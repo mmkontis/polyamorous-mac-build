@@ -1,0 +1,310 @@
+#!/bin/bash
+# One command for a change to the app: a private copy, its checks, and the release (build, sign, notarize, every suite, upload, commit,
+# push, notes). Few lines come out; the rest is in logs. Several chats can use it at once: releases wait for each other, and one release
+# takes every change that is handed in by then.
+#
+#   ./publish.sh new NAME                      a private copy of the source: .build/work/NAME/src (edit there, never here)
+#   ./publish.sh build NAME                    GitHub compiles it, errors only; the program comes back to .build/work/NAME/bin
+#   ./publish.sh test NAME [SUITE...]          what its suites said on GitHub (default: all of them there); names below
+#   ./publish.sh go NAME "Title" < notes.txt   hands it in and publishes it: one line in notes.txt for each change users notice. 20 to 35
+#                                              minutes: run it in the background. DRY=1: everything but the upload, the commit and the push
+#   ./publish.sh wait NAME                     goes on watching a release: it runs by itself, whatever happens to the chat that began it
+#   ./publish.sh status                        what is public, what is handed in, what a release is doing
+#
+# Suites: units window slim tag branch crew drag project-drag move-drag account-drag handoff memory uploads machines triggers scripted
+# memory-guard codex. Published is only what passes all of them; when not, the source goes back to what it was and the changes to failed/.
+# GitHub's Macs do the compiling and most suites of a release (tests/github/mac.yml), and nothing else does (28 Dec 2026): this Mac signs,
+# uploads and runs the three suites that need what is on it. The copy there is PUBLIC, so what goes is looked through first (checked).
+# When GitHub can't, a release says so and is not published. HERE=1 does all of it on this Mac: only when Minas asks for that.
+# PUBLISH_FROM=<the source folder>: tries a changed copy of this script on it.
+# Exit: 0 published (or DRY passed), 1 not published, 2 used wrongly.
+set -uo pipefail
+export LC_ALL=en_US.UTF-8
+SELF=$(cd "$(dirname "$0")" && pwd); T=${PUBLISH_FROM:-$SELF}; W=$T/.build/work; Q=$W/queue; L=$W/release.lock; NOTES=$W/STATE.md; UNSEEN=/private/tmp/claude-501/unseen.lock
+HEAVY=$HOME/Projects/HumanlikeAI-worktrees/bin/heavy; LIVE=https://media.humanlike.co/coworker-code; IN=tools/coworker-code
+PARTS="README.md Resources Sources tests bench docs phone-api server skills-lab build.sh release.sh ship.sh publish.sh Package.swift Package.resolved"
+ALL="units window slim tag branch crew drag project-drag move-drag account-drag handoff memory uploads machines triggers scripted memory-guard codex"
+# What needs this Mac: the server's packages, the app's own projects, the memory guard's signed copy.
+AWAY=${AWAY_REPO:-mmkontis/polyamorous-mac-build}; NEAR="triggers project-drag memory-guard"
+mkdir -p "$Q" "$W/failed"
+die() { echo "STOP: $*" >&2; exit "${code:-1}"; }
+free() { df -m /System/Volumes/Data | tail -1 | awk '{print $4}'; }
+room() { local i; for i in $(seq 1 60); do [ "$(free)" -ge "$1" ] && return 0; sleep 10; done; return 1; }
+note() { printf '\n## %s: %s\n' "$(date '+%a %-d %b, %H:%M')" "$1" >> "$NOTES"; shift; local l; for l in "$@"; do echo "- $l" >> "$NOTES"; done; }
+named() { [[ "${1:-}" =~ ^[a-z0-9][a-z0-9-]{1,30}$ ]] || { code=2; die "a name is 2 to 31 small letters, digits and dashes"; }; D=$W/$1; }
+
+# --- suites ---------------------------------------------------------------------------------------------------------------------------
+# suites BIN SOURCE OUT SUITE...: hidden runs of a finished program. Three rows at once: the first uses the app's own settings and the clipboard,
+# so it holds the lock other chats' runs wait for; the others have settings of their own (COWORKER_SETTINGS, tests/unseen/quiet.m).
+suites() {
+  local bin=$1 C=$2 O=$3; shift 3; local want=" $* " X; X=$(mktemp -d /private/tmp/claude-501/cc-run.XXXXXX) || return 1; mkdir -p "$O"
+  cp -c "$bin" "$X/CoworkerCode" || cp "$bin" "$X/CoworkerCode"; [ -d "$(dirname "$bin")/Sparkle.framework" ] && cp -cR "$(dirname "$bin")/Sparkle.framework" "$X/"
+  ln -s "$C/Resources" "$X/Resources"
+  # The memory guard's own part needs the app as one that answers for itself: from a chat's shell two of its checks can't pass.
+  mkdir "$X/alone"; [ -f "$W/rel73/bin/alone/CoworkerCode" ] && cp "$W/rel73/bin/alone/CoworkerCode" "$X/alone/"
+  printf '#!/bin/bash\nAPP=%q exec %q 900 3000 "$@"\n' "$X/CoworkerCode" "$C/tests/unseen/run.sh" > "$X/hidden.sh"
+  printf '#!/bin/bash\nAPP=%q exec %q 400 3000 "$@"\n' "$X/alone/CoworkerCode" "$C/tests/unseen/run.sh" > "$X/hidden-alone.sh"; chmod +x "$X"/*.sh
+  one() { local n=$1 s=$SECONDS rc; shift; case "$want" in *" $n "*) ;; *) return 0;; esac; room 400
+    (cd "$C" && APP=${RUN:-$X/CoworkerCode} HIDDEN=$X/hidden.sh COWORKER_SETTINGS=${ROW:+cc-test-$$-$n} nice -n 5 "$@") > "$O/$n.txt" 2>&1; rc=$?
+    [ -n "$ROW" ] && defaults delete "cc-test-$$-$n" >/dev/null 2>&1
+    echo "$(date +%T) $n exit $rc in $((SECONDS - s)) s: $(grep -c '^PASS' "$O/$n.txt") pass, $(grep -c '^FAIL' "$O/$n.txt") fail" >> "$O/suites.log"; }
+  local U=tests/unseen/run.sh K="-ApplePersistenceIgnoreState YES -NSTreatUnknownArgumentsAsOpen NO"
+  ( ROW=; for n in units window slim tag project-drag; do case "$want" in *" $n "*) hold=1;; esac; done; [ -n "${hold:-}" ] || exit 0
+    until mkdir $UNSEEN 2>/dev/null; do sleep 0.3; done; trap 'rmdir $UNSEEN' EXIT; trap 'exit 143' TERM INT
+    one units $U 900 3000 --units; one window $U 900 3500 --window-test; one slim $U 700 3000 --slim-test $K; one tag $U 200 3000 --tag-test
+    # It counts on what the app's own settings hold: with new ones the projects can't be dragged.
+    P=$X/projects; mkdir "$P"; cp "$HOME/Library/Application Support/Coworker Code/workspaces.json" "$P/"
+    COWORKER_CODE_SUPPORT=$P one project-drag $U 60 3000 --rail-project-drag-test $K ) & local a=$!
+  ( ROW=b; RUN=$X/hidden.sh one scripted tests/agents/run.sh scripted
+    AGENTS_ONLY=memory RUN=$X/hidden-alone.sh one memory-guard tests/agents/run.sh scripted
+    RUN=$X/hidden.sh one codex tests/agents/run.sh codex ) & local b=$!
+  ( ROW=c; MOST=400 one triggers tests/triggers/run.sh; one handoff $U 1200 2500 --handofftest offline; one memory $U 300 3000 --memory-test; one uploads tests/uploads/run.sh
+    one branch $U 200 3000 --branch-test; one crew $U 90 3000 --crew-test $K; one drag $U 60 3000 --rail-drag-test $K
+    one move-drag $U 60 3000 --move-drag-test $K; one account-drag $U 90 3000 --move-drag-test accounts $K; one machines tests/machines/run.sh ) & local c=$!
+  wait $a $b $c; rm -rf "${X:?}"
+}
+clean() {  # clean OUT SUITE
+  local f=$1/$2.txt b; [ -s "$f" ] || return 1; b=$(grep '^FAIL' "$f"); grep -q '^PASS' "$f" || return 1; grep -qE '^Ended:|Segmentation|Fatal error' "$f" && return 1
+  [ "$2" = scripted ] && b=$(grep -v 'memory guard: a command that left the chat\|memory guard: it hears of it when it works again' <<<"$b"); [ -z "$b" ]
+}
+bad() { local o=$1 n r=; shift; for n in "$@"; do clean "$o" "$n" || r="$r $n"; done; echo $r; }
+passed() { local n t=0; for n in $ALL; do [ -f "$1/$n.txt" ] && t=$((t + $(grep -c '^PASS' "$1/$n.txt"))); done; echo $t; }
+
+# The trigger checks run the real server's code: linked beside the copy, from a checkout that has its packages.
+server() {
+  local d n; for d in "$T/../.." "$HOME/Projects/HumanlikeAI/.claude/worktrees/integration-catalog-0c5556" "$HOME/Projects/HumanlikeAI"; do
+    [ -d "$d/Humanlike-node/node_modules" ] && { for n in Humanlike-next Humanlike-node; do ln -sfn "$(cd "$d/$n" && pwd)" "$1/$n"; done; return; }; done
+}
+
+# --- a private copy -------------------------------------------------------------------------------------------------------------------
+new() {
+  named "$1"; [ -e "$D" ] && die "$D is there already: take another name"
+  room 1500 || die "less than 1.5 GB of disk is free"
+  local t=$W/.new.$$ x; mkdir -p "$t" "$D/base" "$D/results" "$D/obj" "$D/bin"
+  # What is committed, not what a release may be changing here at this moment.
+  git -C "$T/../.." archive HEAD $IN | tar -x -C "$t" || die "the source could not be read"
+  for x in $PARTS; do [ -e "$t/$IN/$x" ] && mv "$t/$IN/$x" "$D/base/"; done; rm -rf "${t:?}"; cp -cR "$D/base" "$D/src"
+  server "$W"
+  note "$1 begun, private copy .build/work/$1 (publish.sh)" "On the source of $(git -C "$T" log -1 --format=%h)."
+  echo "Edit in $D/src, then: ./publish.sh build $1"
+}
+build() {
+  named "$1"; [ -d "$D/src" ] || die "there is no copy $1"; local P=$T/.build/out/Products/Debug s=$SECONDS c; mkdir -p "$D/obj" "$D/bin"; cd "$D/src" || exit 1
+  python3 -I - "$D/obj" Sources/CoworkerCode/*.swift > "$D/obj/map.json" <<'P'
+import json,sys,os
+o=sys.argv[1]; m={"":{"swift-dependencies":o+"/all.swiftdeps"}}
+for f in sys.argv[2:]:
+    b=o+"/"+os.path.basename(f)[:-6]; m[f]={"object":b+".o","swift-dependencies":b+".swiftdeps"}
+print(json.dumps(m))
+P
+  nice -n 10 swiftc -swift-version 5 -Onone -enable-batch-mode -incremental -j 8 -output-file-map "$D/obj/map.json" -module-name CoworkerCode -parse-as-library -target arm64-apple-macos14.0 -D DEBUG -enable-testing \
+    -I "$P" -F "$P" -emit-executable -o "$D/bin/CoworkerCode" Sources/CoworkerCode/*.swift "$P/SwiftTerm.o" -framework Sparkle -Xlinker -rpath -Xlinker "$P" -Xlinker -rpath -Xlinker @loader_path > "$D/build.log" 2>&1; c=$?
+  [ $c = 0 ] && vtool -set-build-version macos 14.0 14.0 -replace -output "$D/bin/CoworkerCode" "$D/bin/CoworkerCode" 2>/dev/null; [ $c = 0 ] && codesign -f -s - "$D/bin/CoworkerCode" 2>/dev/null
+  echo "build $([ $c = 0 ] && echo fine || echo FAILED) in $((SECONDS - s)) s"; [ $c = 0 ] || { grep -E "error:|ld: |Undefined" "$D/build.log" | sort -u | cut -c1-300 | head -20; exit 1; }
+}
+try() {
+  named "$1"; shift; [ -x "$D/bin/CoworkerCode" ] || die "build it first"; [ $# -gt 0 ] || set -- units; local n b
+  for n in "$@"; do case " $ALL " in *" $n "*) ;; *) code=2; die "there is no suite $n";; esac; done
+  mkdir -p "$D/src/.build"; (for n in "$@"; do rm -f "$D/results/$n.txt"; done); suites "$D/bin/CoworkerCode" "$D/src" "$D/results" "$@"; b=$(bad "$D/results" "$@")
+  echo "$(passed "$D/results") checks passed"; [ -z "$b" ] && exit 0; echo "not clean: $b"; for n in $b; do grep -hE '^FAIL|^Ended|Fatal' "$D/results/$n.txt" | cut -c1-400 | head -8; done; exit 1
+}
+
+# --- on GitHub ------------------------------------------------------------------------------------------------------------------------
+# away SOURCE OUT BRANCH: hands SOURCE to GitHub and waits for the program. 0: it is in OUT/away, and its suites go on in run $run;
+# 1: it can't go like this, by a mistake in the code or something private in it (OUT/away.why); 2: GitHub can't just now (also there).
+run=
+away() {
+  local src=$1 o=$2 branch=$3 c= s=$SECONDS st= end= steps= job= seen=$SECONDS why= again=0 v; run=
+  G() { GIT_DIR=$W/away.git GIT_WORK_TREE=$src GIT_INDEX_FILE=$o/away.index GIT_AUTHOR_NAME=mmkontis GIT_COMMITTER_NAME=mmkontis \
+    GIT_AUTHOR_EMAIL=62627486+mmkontis@users.noreply.github.com GIT_COMMITTER_EMAIL=62627486+mmkontis@users.noreply.github.com git -C "$src" "$@"; }
+  no() { echo "GitHub: $1" | tee "$o/away.why"; [ -n "$run" ] && gh run cancel "$run" -R "$AWAY" >/dev/null 2>&1; run=; return 2; }
+  command -v gh >/dev/null || { no "the gh command is missing"; return 2; }
+  [ -d "$W/away.git" ] || git init -q --bare "$W/away.git" || { no "no folder for its copy"; return 2; }
+  # Only what the build and its suites need, named one by one: a new folder stays at home until somebody adds it here.
+  printf '/*\n!/Sources/\n!/Resources/\n!/tests/\n!/Package.swift\n!/Package.resolved\n!/build.sh\n!/publish.sh\n!/.github/\n/tests/triggers/\n.DS_Store\n.env*\n' > "$W/away.git/info/exclude"
+  mkdir -p "$src/.github/workflows"; cp "$src/tests/github/mac.yml" "$src/.github/workflows/mac.yml"; cp "$src/tests/github/README.md" "$src/.github/README.md"
+  { echo "XCODE=$(xcodebuild -version | awk 'NR==1{print $2}')"; echo "CLAUDE=$("$HOME/.local/bin/claude" --version | awk '{print $1}')"; echo "CODEX=$(codex --version | awk '{print $2}')"; } > "$src/.github/versions.env"
+  rm -f "$o/away.index"; G add -A . 2> "$o/away.log" && v=$(G write-tree) && c=$(G commit-tree "$v" -m "Polyamorous for Mac: $branch") || { no "its copy could not be made"; return 2; }
+  checked "$v" "$src" "$o" || return 1
+  G push -q --force "https://github.com/$AWAY.git" "$c:refs/heads/$branch" 2>> "$o/away.log" || { no "the source could not be sent ($(tail -1 "$o/away.log" | cut -c1-160))"; return 2; }
+  for v in $(seq 1 30); do run=$(gh run list -R "$AWAY" --commit "$c" --json databaseId -q '.[0].databaseId' 2>/dev/null); [ -n "$run" ] && break; sleep 3; done
+  [ -n "$run" ] || { no "nothing began"; return 2; }
+  echo "GitHub compiles it: https://github.com/$AWAY/actions/runs/$run"
+  while :; do
+    v=$(gh api "repos/$AWAY/actions/runs/$run/jobs" --jq '.jobs[]|select(.name=="Build")|[.status,(.conclusion//"-"),(.steps|length),.id]|@tsv' 2>/dev/null)
+    [ -n "$v" ] && { read -r st end steps job <<<"$v"; seen=$SECONDS; }
+    if [ "$st" = completed ]; then
+      # Dropped unbegun because no Mac was free for 15 minutes: asked for again. What it refuses for another reason stays refused.
+      why=; [ "$steps" = 0 ] && why=$(gh api "repos/$AWAY/check-runs/$job/annotations" --jq '[.[].message]|join(" ")' 2>/dev/null)
+      [[ "$why" == *"not acquired"* ]] && [ $again -lt 5 ] || break
+      again=$((again + 1)); st=; echo "GitHub had no free Mac: asked again"; gh run rerun "$run" -R "$AWAY" >/dev/null 2>&1; sleep 20; continue
+    fi
+    [ $((SECONDS - seen)) -gt 600 ] && { no "it can't be reached any more"; return 2; }
+    [ "$st" != in_progress ] && [ $((SECONDS - s)) -gt 5400 ] && { no "no Mac was free for an hour and a half"; return 2; }
+    [ $((SECONDS - s)) -gt 10800 ] && { no "it takes too long"; return 2; }
+    sleep 10
+  done
+  if [ "$end" != success ]; then
+    # Never begun: the account may not run anything there (its budget), and it says so in a note on the job.
+    [ "$steps" = 0 ] && { no "$(cut -c1-200 <<<"${why:-it refused the job}" | sed 's/\.$//')"; return 2; }
+    gh run view -R "$AWAY" --job "$job" --log > "$o/away-build.log" 2>/dev/null
+    grep -oE '[^/ ]+\.swift:[0-9]+:[0-9]+: .{0,12}error:.*' "$o/away-build.log" | sort -u | head -5 | cut -c1-240 > "$o/away.why"; [ -s "$o/away.why" ] && return 1
+    no "its build broke off ($end)"; return 2
+  fi
+  rm -rf "${o:?}/away" "${o:?}/away.new"; mkdir -p "$o/away"
+  for v in 1 2; do rm -rf "${o:?}/away.new"; perl -e 'alarm shift; exec @ARGV' 900 gh run download "$run" -R "$AWAY" -n program -D "$o/away.new" 2>> "$o/away.log" && break; done
+  [ -f "$o/away.new/program.tgz" ] && tar -xzf "$o/away.new/program.tgz" -C "$o/away" || { no "the program could not be fetched"; return 2; }
+  rm -rf "${o:?}/away.new"
+  [ "$(cat "$o/away/built-from")" = "$c" ] && [ -x "$o/away/CoworkerCode" ] && [ -d "$o/away/Sparkle.framework" ] || { no "what came back is not this source"; return 2; }
+  echo "compiled on GitHub after $(((SECONDS - s) / 60)) min"
+}
+# checked TREE SOURCE OUT: the copy is public, for good. Nothing goes there with a key, an address of ours or this Mac's user name in it.
+checked() {
+  local x=$3/away.look; rm -rf "${x:?}"; mkdir -p "$x"; : > "$3/away.why"
+  GIT_DIR=$W/away.git git archive "$1" | tar -x -C "$x" || { echo "what goes out could not be looked through" > "$3/away.why"; return 1; }
+  command -v gitleaks >/dev/null || { echo "gitleaks is missing, and nothing goes out unseen: brew install gitleaks" > "$3/away.why"; return 1; }
+  gitleaks dir "$x" -c "$2/tests/github/gitleaks.toml" --no-banner --redact --report-format csv --report-path "$3/away.leaks" >/dev/null 2>&1 \
+    || { [ -s "$3/away.leaks" ] || { echo "the look for keys did not work: is tests/github in the source?" > "$3/away.why"; return 1; }
+      echo "something in it looks like a key: $(tail -n +2 "$3/away.leaks" 2>/dev/null | cut -d, -f1,3,6 | sed "s|$x/||" | head -3 | tr '\n' ' ')" > "$3/away.why"; return 1; }
+  (cd "$x" && LC_ALL=C /usr/bin/grep -rnIoE "[A-Za-z0-9._+-]+@(theunivation|univation|humanlike|founderlike|dikio|gmail|icloud)\.[a-z]+|$(id -un)" . | /usr/bin/grep -vE ':a@gmail\.com$|@api\.humanlike|:x@') | head -5 | cut -c1-160 > "$3/away.why"
+  [ -s "$3/away.why" ] && return 1; rm -rf "${x:?}"
+}
+# fetched OUT: waits for the suites of run $run and puts what they said into OUT/results. A group that no Mac was free for in 15 minutes is
+# dropped by GitHub unbegun: it is asked for again, five times at most.
+fetched() {
+  local o=$1 s=$SECONDS st= again=0 v; [ -n "$run" ] || return 1
+  while [ $((SECONDS - s)) -lt 7200 ]; do
+    sleep 10; st=$(gh run view "$run" -R "$AWAY" --json status -q .status 2>/dev/null); [ "$st" = completed ] || continue
+    v=$(gh api "repos/$AWAY/actions/runs/$run/jobs" --jq '[.jobs[]|select(.name!="Build" and (.steps|length)==0)]|length' 2>/dev/null)
+    [ "${v:-0}" -gt 0 ] && [ $again -lt 5 ] || break
+    again=$((again + 1)); echo "GitHub had no free Mac for $v of the groups: asked again"; gh run rerun "$run" -R "$AWAY" --failed >/dev/null 2>&1; sleep 20
+  done
+  [ "$st" = completed ] || gh run cancel "$run" -R "$AWAY" >/dev/null 2>&1
+  rm -rf "${o:?}/away.results"; gh run download "$run" -R "$AWAY" -p 'results-*' -D "$o/away.results" 2>> "$o/away.log"
+  mkdir -p "$o/results"; for st in "$o"/away.results/*/*.txt; do [ -f "$st" ] && cp "$st" "$o/results/"; done; cat "$o"/away.results/*/suites.log > "$o/results/away.log" 2>/dev/null; run=
+}
+# row BIN SOURCE OUT SUITE...: on GitHub's Mac, one suite after the other, again when it isn't clean, three times at most.
+row() {
+  local bin=$1 src=$2 o=$3 n t out; shift 3
+  for n in "$@"; do for t in 1 2 3; do suites "$bin" "$src" "$o" "$n"; tail -1 "$o/suites.log"; clean "$o" "$n" && break; [ $t = 3 ] || mv "$o/$n.txt" "$o/$n.round$t.txt"; done; done
+  out=$(bad "$o" "$@"); [ -z "$out" ] && exit 0; echo "not clean: $out"; for n in $out; do echo "--- $n"; grep -hE '^FAIL|^Ended|Fatal' "$o/$n.txt" | cut -c1-400 | head -20; tail -5 "$o/$n.txt" | cut -c1-400; done; exit 1
+}
+# farBuild NAME: compiled on GitHub; its suites go on there by themselves, and farTest gets what they said.
+same() { [ -s "$D/github/run" ] && diff -rq -x .build -x .github -x .DS_Store "$D/src" "$D/github/src" >/dev/null 2>&1; }
+farBuild() {
+  named "$1"; [ -d "$D/src" ] || die "there is no copy $1"; local o=$D/github
+  rm -rf "${o:?}"; mkdir -p "$o" "$D/bin"; cp -cR "$D/src" "$o/src"; away "$o/src" "$o" "$1"; case $? in 0) ;; 1) echo "it can't be built like this:"; cat "$o/away.why"; exit 1;; *) exit 1;; esac
+  rm -rf "${D:?}/bin/CoworkerCode" "${D:?}/bin/Sparkle.framework"; cp -cR "$o/away/CoworkerCode" "$o/away/Sparkle.framework" "$D/bin/"; echo "$run" > "$o/run"
+}
+farTest() {
+  named "$1"; local name=$1 o=$D/github b n far= near=; shift
+  for n in "$@"; do case " $ALL " in *" $n "*) ;; *) code=2; die "there is no suite $n";; esac; done
+  same || farBuild "$name"
+  for n in ${@:-$ALL}; do case " $NEAR " in *" $n "*) [ $# -gt 0 ] && near="$near $n";; *) far="$far $n";; esac; done
+  if [ -n "$far" ] && [ ! -d "$o/results" ]; then run=$(cat "$o/run"); fetched "$o"; fi
+  mkdir -p "$o/results"; [ -n "$near" ] && suites "$D/bin/CoworkerCode" "$D/src" "$o/results" $near
+  b=$(bad "$o/results" $far $near); echo "$(passed "$o/results") checks passed, logs in $o/results"; [ -z "$b" ] && exit 0
+  echo "not clean: $b"; for n in $b; do grep -hE '^FAIL|^Ended|Fatal' "$o/results/$n.txt" 2>/dev/null | cut -c1-400 | head -8; done; exit 1
+}
+
+# --- the release ----------------------------------------------------------------------------------------------------------------------
+handIn() {
+  local n=$1 title=$2 e=$Q/$1; [ -d "$D/src" ] || die "there is no copy $n"; [ -n "$title" ] || { code=2; die 'give it a title: ./publish.sh go NAME "Title" < notes.txt'; }
+  [ -t 0 ] && { code=2; die "the changes come on stdin, one a line"; }
+  rm -rf "${e:?}.new" "${e:?}"; mkdir -p "$e.new"; grep -v '^[[:space:]]*$' > "$e.new/notes.txt" || die "no changes were given"
+  grep -q $'\xe2\x80\x94\|\xe2\x80\x93' "$e.new/notes.txt" && die "no long dashes in the changes, please"
+  rm -rf "${D:?}/src/.build" "${D:?}/base/.build"; find "$D/src" -name .DS_Store -delete
+  (cd "$D" && git diff --no-index --binary --full-index --no-color base src) > "$e.new/change.patch"; [ -s "$e.new/change.patch" ] || die "$n changes nothing"
+  echo "$title" > "$e.new/title"; mv "$e.new" "$e"
+}
+lock() {
+  local p said=
+  until mkdir "$L" 2>/dev/null; do
+    p=$(cat "$L/pid" 2>/dev/null); if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then rm -rf "${L:?}"; continue; fi
+    [ -n "$said" ] || { echo "another release runs: this one waits, or goes along with it"; said=1; }; sleep 5
+    [ -d "$Q/$1" ] || [ -f "$W/failed/$1/why" ] || { p=$(cat "$W/$1/published" 2>/dev/null); [ -n "$p" ] && { echo "$p"; exit 0; }; }
+    [ -f "$W/failed/$1/why" ] && { echo "NOT published: $(cat "$W/failed/$1/why")"; exit 1; }
+  done; echo $$ > "$L/pid"
+}
+go() {
+  named "$1"; [ -d "$Q/$1" ] && die "$1 is handed in already: ./publish.sh wait $1"
+  rm -rf "${W:?}/failed/$1"; rm -f "$D/published"; handIn "$1" "${2:-}"; : > "$D/go.log"
+  # In a session of its own: a chat that is closed, stopped or moved to another account used to take the release with it.
+  perl -MPOSIX -e 'exit 0 if fork; POSIX::setsid(); my $l=shift; open STDIN,"</dev/null"; open STDOUT,">>",$l; open STDERR,">&STDOUT"; exec @ARGV' "$D/go.log" "$SELF/publish.sh" _release "$1"
+  follow "$1"
+}
+follow() {
+  named "$1"; local seen=0 n i=0 last; [ -f "$D/go.log" ] || die "$1 was never handed in"
+  while :; do
+    n=$(wc -l < "$D/go.log"); [ "$n" -gt "$seen" ] && { sed -n "$((seen + 1)),${n}p" "$D/go.log"; seen=$((n)); }
+    last=$(grep -E '^(PUBLISHED|NOT published|DRY:|STOP:)' "$D/go.log" | tail -1)
+    case "$last" in PUBLISHED*|DRY:*) exit 0;; ?*) exit 1;; esac
+    # Gone without a last word (the Mac restarted, or somebody ended it): two looks, for it may only just have begun.
+    if pgrep -f "publish.sh _release $1\$" >/dev/null; then i=0; else i=$((i + 1)); [ $i -ge 5 ] && { echo "NOT published: the release was cut off. See ./publish.sh status, then go again"; exit 1; }; fi
+    sleep 2
+  done
+}
+release() {
+  named "$1"; local me=$1 dry=${DRY:-} e n b t N R s=$SECONDS tag took=() out; lock "$me"; trap 'rm -rf "${L:?}"' EXIT; trap 'exit 143' TERM INT
+  # Before anything is changed: the change leaves the queue, or another release would take it along later.
+  early() { rm -rf "${W:?}/failed/$me"; mv "$Q/$me" "$W/failed/$me"; echo "$1" > "$W/failed/$me/why"; echo "NOT published: $1"; exit 1; }
+  cd "$T" || exit 1; source version.env; N=$((BUILD + 1)); R=$W/auto$N; tag="$VERSION-$N"
+  # One of this script's that was cut off (the Mac restarted) left its changes here; they are still handed in or in its folder.
+  if [ -f "$W/release.mark" ]; then n=$(cat "$W/release.mark"); echo "cleaning up after $n, which was cut off"; git restore -q --source=HEAD --staged --worktree . && git clean -fdq . ; source version.env; N=$((BUILD + 1)); R=$W/auto$N; tag="$VERSION-$N"; rm -f "$W/release.mark"; fi
+  # One that is made by hand says so in the notes.
+  t=$(grep -E "^## .*: $N (is TAKEN|is OUT|was a DRY|NOT published)" "$NOTES" | tail -1); [[ $t == *"is TAKEN"* && $t != *"by publish.sh"* ]] && early "$N is being released by hand (STATE.md)"
+  [ -z "$(git status --porcelain .)" ] || early "the source here has changes nobody handed in: git status"
+  git fetch -q origin "$(git branch --show-current)" || early "GitHub can't be reached"; [ "$(git rev-parse HEAD)" = "$(git rev-parse '@{u}')" ] || early "the branch and GitHub differ"
+  [ "$(curl -fsSL "$LIVE/latest.json?v=$(date +%s)" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["build"])')" = "$BUILD" ] || early "the public build is not $BUILD"
+  room 2000 || early "less than 2 GB of disk is free"
+  rm -rf "${R:?}"; mkdir -p "$R/results" "$R/$IN/.build"; : > "$R/notes.txt"
+  back() { cd "$T" && git restore -q --source=HEAD --staged --worktree . && git clean -fdq . ; }
+  fail() { local x; set -- "$(tr '\n' ' ' <<<"$1")"; back; for x in "${took[@]}"; do rm -rf "${W:?}/failed/$x"; mv "$Q/$x" "$W/failed/$x"; echo "$1" > "$W/failed/$x/why"; done
+    note "$N NOT published ($1): ${took[*]}" "The source is as it was; the changes are in .build/work/failed, logs in .build/work/auto$N. The number is free."; echo "NOT published: $1"; echo "logs: $R"; exit 1; }
+  echo "$N" > "$W/release.mark"
+  trap 'back; rm -f "$W/release.mark"; rm -rf "${L:?}"; [ -n "$run" ] && gh run cancel "$run" -R "$AWAY" >/dev/null 2>&1' EXIT; trap 'kill $(jobs -p) 2>/dev/null; exit 143' TERM INT
+  for e in "$Q/$me" $(ls -d "$Q"/*/ 2>/dev/null); do e=${e%/}; n=$(basename "$e"); [[ " ${took[*]:-} " == *" $n "* || $n == *.new ]] && continue; [ -n "$dry" ] && [ "$n" != "$me" ] && continue
+    if (cd "$T/../.." && git apply -p2 --3way --directory=$IN "$e/change.patch") > "$R/apply-$n.log" 2>&1; then took+=("$n"); cat "$e/notes.txt" >> "$R/notes.txt"
+    else back; rm -rf "${W:?}/failed/$n"; mv "$e" "$W/failed/$n"; echo "it doesn't fit on $BUILD any more: make a new copy and bring the change over" > "$W/failed/$n/why"
+      [ "$n" = "$me" ] && { echo "NOT published: $(cat "$W/failed/$n/why")"; exit 1; }
+      # What had gone on before is put on again.
+      for b in ${took[@]+"${took[@]}"}; do (cd "$T/../.." && git apply -p2 --3way --directory=$IN "$Q/$b/change.patch") >> "$R/apply-$n.log" 2>&1; done; fi; done
+  note "$N is TAKEN: ${took[*]}, by publish.sh" "Built in the worktree; no changes there until a line says $N is OUT. Logs in .build/work/auto$N."
+  echo "$N: ${took[*]}"
+  for n in $PARTS; do [ -e "$n" ] && cp -cR "$n" "$R/$IN/"; done
+  server "$R"
+  local pre=
+  if [ -z "${HERE:-}" ]; then
+    for t in 1 2 3; do away "$R/$IN" "$R" main; case $? in 0) pre=$R/away; break;; 1) fail "it can't be built like this: $(head -2 "$R/away.why")";; esac; [ $t = 3 ] || sleep 60; done
+    [ -n "$pre" ] || fail "$(cat "$R/away.why"). Nothing was compiled on this Mac"
+  fi
+  local lines=(); while IFS= read -r b; do lines+=("$b"); done < "$R/notes.txt"
+  (PREBUILT=$pre "$HEAVY" ./release.sh --no-upload "${lines[@]}" > "$R/release.log" 2>&1; echo "exit $?" >> "$R/release.log") & b=$!
+  until grep -q "^Shipped Coworker Code $VERSION ($N)" "$R/release.log" 2>/dev/null; do kill -0 $b 2>/dev/null || fail "it doesn't build: $(grep -m1 'error:' "$R/release.log" | cut -c1-200)"; sleep 1; done
+  echo "built and signed after $(((SECONDS - s) / 60)) min"
+  mkdir -p "$R/bin"; cp -c "${pre:-.build/release}/CoworkerCode" "$R/bin/"; cp -cR "${pre:-.build/release}/Sparkle.framework" "$R/bin/"
+  # What GitHub ran is fetched: each suite had its three rounds there. The rounds below are for the ones that run here.
+  if [ -n "$pre" ]; then suites "$R/bin/CoworkerCode" "$R/$IN" "$R/results" $NEAR; fetched "$R"; else suites "$R/bin/CoworkerCode" "$R/$IN" "$R/results" $ALL; fi
+  # One that isn't clean runs again by itself, twice at most: three rows at once can be too much for a busy Mac.
+  for t in 1 2; do out=$(bad "$R/results" $([ -n "$pre" ] && echo $NEAR || echo $ALL)); [ -z "$out" ] && break; echo "once more: $out"; for n in $out; do mv "$R/results/$n.txt" "$R/results/$n.round$t.txt" 2>/dev/null; suites "$R/bin/CoworkerCode" "$R/$IN" "$R/results" "$n"; done; done
+  out=$(bad "$R/results" $ALL); wait $b; tail -1 "$R/release.log" | grep -q '^exit 0$' || fail "Apple's check or the packing failed (release.log)"
+  [ -z "$out" ] || fail "not clean after three rounds: $out. $(for n in $out; do grep -hE '^FAIL|^Ended' "$R/results/$n.txt" | cut -c1-200 | head -3; done)"
+  echo "$(passed "$R/results") checks passed, notarized"; rm -rf "$R/bin"
+  if [ -n "$dry" ]; then back; mv "$Q/$me" "$D/handed-in-dry" 2>/dev/null; rm -rf "release/$tag"; note "$N was a DRY run and is free again" "Nothing was published or committed."; echo "DRY: not published, the source is as it was ($(((SECONDS - s) / 60)) min)"; exit 0; fi
+  "$HEAVY" ./release.sh --upload-only "release/$tag" > "$R/upload.log" 2>&1 || { rm -f "$W/release.mark"; trap 'rm -rf "${L:?}"' EXIT; note "$N: the UPLOAD broke off" "Look at .build/work/auto$N/upload.log, then ./release.sh --upload-only release/$tag. The worktree holds the build, not committed."; die "the upload broke off: $R/upload.log. Again: ./release.sh --upload-only release/$tag"; }
+  # It is public from here on: the source is never taken back.
+  rm -f "$W/release.mark"
+  trap 'rm -rf "${L:?}"' EXIT
+  { echo "Coworker Code $N: $(for n in "${took[@]}"; do cat "$Q/$n/title"; done | paste -sd';' - | sed 's/;/; /g')"; echo; sed 's/^/- /' "$R/notes.txt"; echo; echo "${COAUTHOR:-Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>}"; } > "$R/commit.txt"
+  git add -A . && git commit -q -F "$R/commit.txt" && git push -q || echo "WARNING: it is public, but the commit or push failed: git status in $T" >&2
+  t="PUBLISHED $VERSION ($N) in $(((SECONDS - s) / 60)) min: ${took[*]}. Commit $(git rev-parse --short HEAD). $LIVE/Coworker-Code-$tag.dmg"
+  note "$N is OUT: ${took[*]}, by publish.sh" "$(passed "$R/results") checks on its release program, all suites clean. Commit $(git rev-parse --short HEAD), pushed; the worktree equals the build and is free. The next number is $((N + 1))."
+  for n in "${took[@]}"; do mkdir -p "$W/$n"; echo "$t" > "$W/$n/published"; mv "$Q/$n" "$R/$n"; rm -rf "${W:?}/$n/obj" "${W:?}/$n/bin"; done
+  echo "$t"
+}
+status() {
+  source "$T/version.env"; echo "here: $VERSION ($BUILD), public: $(curl -fsSL "$LIVE/latest.json?v=$(date +%s)" | python3 -I -c 'import json,sys; j=json.load(sys.stdin); print(j["label"], j["published"])')"
+  echo "handed in: $(ls "$Q" | tr '\n' ' ')"; [ -d "$L" ] && echo "a release runs (pid $(cat "$L/pid")): $(tail -1 "$(ls -td "$W"/auto*/results/suites.log 2>/dev/null | head -1)" 2>/dev/null)"
+  tail -4 "$NOTES" | cut -c1-240; echo "disk: $(free) MB free"
+}
+case "${1:-}" in new) shift; new "$@";; build) shift; if [ -n "${HERE:-}" ]; then build "$@"; else farBuild "$@"; fi;; test) shift; if [ -n "${HERE:-}" ]; then try "$@"; else farTest "$@"; fi;; go) shift; go "$@";; wait) shift; follow "$@";; _release) shift; release "$@";; status) status;; _suites) shift; suites "$@";; _row) shift; row "$@";; *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2;; esac
