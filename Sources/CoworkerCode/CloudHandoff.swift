@@ -1,0 +1,753 @@
+import Foundation
+
+/// Close the lid, the work continues in the cloud (docs/cloud/index.html, "Recommended design"). When the Mac goes
+/// to sleep with Settings › Sessions › Continue in the cloud on, each Claude Code session working on this Mac is
+/// stopped cleanly, and its transcript, its uncommitted changes (GitSync) and its session id go to the Agents VPS
+/// machine, which continues the same session with a detached `claude -p --resume`. On wake the Mac follows that run
+/// (its stream-json log, read from an offset, shown in the chat as it would be locally) until the turn ends, then
+/// pulls the transcript and the git result back, applies them if the Mac's tree is unchanged since the hand-off, and
+/// takes the session back.
+///
+/// Never two agents on one session: a lease per session with an epoch, kept on the machine (`lease` beside the run)
+/// and here (handoffs.json). The Mac starts a cloud run only with epoch n+1 written first; the runner refuses any
+/// other epoch; taking it back writes "mac n+2", so a run that hadn't started yet can never start. The cloud never
+/// starts anything on its own. While a session is in the cloud no local CLI starts for it (SessionStore.send holds
+/// its messages until it is back). Credentials: the Claude token of the session's own account (a VPS twin's
+/// long-lived token from Accounts › Agents VPS, else the profile's current sign-in when it stays valid for over an
+/// hour), read from the Keychain and passed only in the run's environment, never written to the machine's disk. A run whose
+/// account runs out goes on with the next one's, and comes back here when none is left (CloudRelay.swift).
+@MainActor
+final class CloudHandoff {
+    static let shared = CloudHandoff()
+
+    static var machineName: String {
+        if let m = UserDefaults.standard.string(forKey: CloudPrefs.machine)?.trimmed, !m.isEmpty { return m }
+        return "coworker-code-cloud"
+    }
+    /// Payloads bigger than this can't go up inside the sleep window (the first copy of a big repo goes after a turn).
+    static let sleepPayloadLimit = 40_000_000
+    /// The first copy of a project. It was 400 MB, because the copy stood twice on this Mac's disk and once in memory before it left;
+    /// now it goes as git makes it. What the machine has room for is asked before (CloudRelay.preseed).
+    static let seedLimit = 4_000_000_000
+    /// What is copied ahead by itself (turnEnded). Nobody asked for gigabytes then: a bigger project goes with its first Send to Cloud.
+    static let aheadLimit = 400_000_000
+    static let home = "/home/user"
+    static let runsDir = "/home/user/.coworker-cloud"
+
+    struct Record: Codable {
+        var session: UUID
+        var sid: String              // the Claude session id (same on both sides)
+        var machine: String
+        var epoch: Int
+        var cwd: String              // the real path, the same on the machine
+        var transcript: String       // the local .jsonl; what the cloud adds to it comes back
+        var git: GitSync.Snapshot?
+        var started: Date
+        var offset = 0               // bytes of run.log already shown
+        var queuePaused = false      // the session's queue state before the hand-off
+        var pid: Int?
+        // Who it runs on, and how it went (CloudRelay.swift). Optional: a record an earlier build made has none of it.
+        var talkFrom: Int?           // where in `transcript` the part that was sent begins (CloudTranscript)
+        var talkSent: Int?           // how long that part was
+        var home: String?            // the account whose profile holds `transcript`
+        var accounts: [String]?      // whose sign-ins the run got, in the order it takes them
+        var at: Int?                 // the one at work
+        var said: String?            // its words for the limit
+        var spent: String?           // none is left: "limit" or "signin"
+        var closed: Bool?            // Claude said how the turn ended
+        var tired: Bool?             // ten API calls in a row failed
+        var stopped: Bool?           // you stopped it
+    }
+
+    private(set) var records: [UUID: Record] = [:] { didSet { if oldValue.count != records.count { tellRows(Set(oldValue.keys).symmetricDifference(records.keys)) } } }
+    private var leases: [String: Int] = [:]          // session id -> last epoch used
+    private var repos: [String: String] = [:]        // "machine|repo root" -> the commit the machine has checked out
+    private var preseeded: [String: Date] = [:]
+    private var following: Set<UUID> = []
+    private var replay: [UUID: ClaudeEngine] = [:]
+    /// Tests point the hand-off at a throwaway machine with a key held in memory.
+    var remoteOverride: CloudRemote?
+
+    private var file: URL { SleepGuard.folder.appendingPathComponent("handoffs.json") }
+
+    private init() { load() }
+
+    // MARK: state on disk
+
+    private struct Saved: Codable {
+        var records: [Record] = []
+        var leases: [String: Int] = [:]
+        var repos: [String: String] = [:]
+    }
+
+    private func load() {
+        guard let d = try? Data(contentsOf: file), let s = try? JSONDecoder().decode(Saved.self, from: d) else { return }
+        records = Dictionary(uniqueKeysWithValues: s.records.map { ($0.session, $0) })
+        leases = s.leases
+        repos = s.repos
+    }
+
+    private func save() {
+        let s = Saved(records: Array(records.values), leases: leases, repos: repos)
+        if let d = try? JSONEncoder().encode(s) { try? d.write(to: file, options: .atomic) }
+    }
+
+    func note(_ id: UUID, _ change: (inout Record) -> Void) {
+        guard var r = records[id] else { return }
+        change(&r)
+        records[id] = r
+        save()
+    }
+    /// Tests say which sign-ins a run gets.
+    var signInsForTests: [SignIn]?
+    /// Tests put a chat in the cloud with no machine behind it, or take it out again.
+    func putForTests(_ id: UUID, _ r: Record?) { records[id] = r }
+    /// Tests take a chat that goes on here (`goOnHere`) instead of starting its agent.
+    var goOnHook: ((AgentSession, String) -> Void)?
+    /// Send to Cloud was picked and the machine is being made ready; the chat still works here.
+    private(set) var asking: Set<UUID> = []
+
+    func inCloud(_ s: AgentSession) -> Bool { records[s.id] != nil || leaving.contains(s.id) }
+    /// Stopped here and not there yet (`handOff`), which takes up to 25 seconds. Nothing may start in one meanwhile: its
+    /// goal's next turn, or a queued message, started a CLI here on the conversation the cloud was about to go on with.
+    var leaving: Set<UUID> = [] { didSet { tellRows(leaving.symmetricDifference(oldValue)) } }
+    func isLeaving(_ s: AgentSession) -> Bool { leaving.contains(s.id) }
+
+    /// Its agent works in the cloud: sent there from this Mac, or on an account that lives on another machine. Its row has a cloud
+    /// before the title (CloudSign).
+    func works(_ s: AgentSession) -> Bool { inCloud(s) || AppModel.shared.accounts.account(s.accountId)?.host != nil }
+
+    /// The rows of chats that just went there or came back draw again. A moment later: the records are read while the app is still being made.
+    private func tellRows(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        DispatchQueue.main.async { MainActor.assumeIsolated { for id in ids { AppModel.shared.sessions.session(id)?.objectWillChange.send() } } }
+    }
+    func lease(_ sid: String) -> Int? { leases[sid] }
+
+    func remote() -> CloudRemote? { remoteOverride ?? CloudRemote.current(machine: Self.machineName) }
+
+    // MARK: who may go
+
+    /// Why a session stays on this Mac, or nil when it can go. Pure, so `--units` can check it.
+    nonisolated static func blocker(provider: Provider, local: Bool, hasTranscript: Bool, kind: SessionKind,
+                                    macOnlyTool: String?, inRepo: Bool) -> String? {
+        if !local { return "it doesn't run on this Mac" }
+        if provider != .claude { return "only Claude Code chats move to the cloud for now" }
+        if !hasTranscript { return "it has no transcript yet" }
+        if kind == .sub || kind == .fan { return "sub-chats and fan-out runs stay with their chat" }
+        if let t = macOnlyTool { return "this turn used \(t), which only this Mac has" }
+        if !inRepo { return "its folder isn't a git repository" }
+        return nil
+    }
+
+    /// The app's own tools that are over once called: the work goes on without them. Every agent is told to show a checklist
+    /// for work of several steps, and with that counted hardly any chat could go (found on 26 Dec 2026).
+    nonisolated static let doneOnceCalled: Set<String> = ["mcp__coworker-code__update_checklist", "mcp__coworker-code__rename_session", "mcp__coworker-code__set_project_icon"]
+
+    /// An MCP server whose tools the current turn used (the cloud machine has none of this Mac's). Pure.
+    nonisolated static func macOnlyTool(_ items: [TItem]) -> String? {
+        let start = (items.lastIndex { $0.kind == .user }).map { $0 + 1 } ?? 0
+        guard start < items.count else { return nil }
+        for it in items[start...] where it.kind == .tool {
+            guard let n = it.toolName, n.hasPrefix("mcp__"), !doneOnceCalled.contains(n) else { continue }
+            let parts = n.dropFirst(5).components(separatedBy: "__")
+            return parts.first.map { $0 + " tools" } ?? n
+        }
+        return nil
+    }
+
+    /// The Claude token a cloud run of this account may use, and where it came from. Never logged.
+    func token(for a: Account) async -> (name: String, value: String, source: String)? {
+        let accounts = AppModel.shared.accounts.accounts
+        if let twin = accounts.first(where: { $0.isVPS && $0.provider == .claude && $0.limitsFrom == a.id }),
+           let t = SecretStore.get(AgentsVPS.tokenName(twin.id)), !t.isEmpty {
+            return ("CLAUDE_CODE_OAUTH_TOKEN", t, "the account's Agents VPS sign-in")
+        }
+        if let o = await ClaudeKeychain.read(a), let exp = o.expires, exp > Date().addingTimeInterval(65 * 60) {
+            return ("CLAUDE_CODE_OAUTH_TOKEN", o.token, "the account's current sign-in")
+        }
+        return nil
+    }
+
+    /// One line for Settings: what a hand-off would use now. Doesn't wake the machine.
+    func readiness() async -> String {
+        guard let r = remote() else { return "Connect the Agents VPS first (Accounts › Agents VPS): no project key in the Keychain." }
+        var ready: [String] = [], not: [String] = []
+        for a in AppModel.shared.accounts.accounts where a.provider == .claude && a.host == nil && AppModel.shared.accounts.isSignedIn(a.id) {
+            if await token(for: a) != nil { ready.append(a.label) } else { not.append(a.label) }
+        }
+        let state = await r.state()
+        var out = "Machine \(r.machine): " + (state ?? "not made yet (made at the first hand-off)") + ". "
+        out += ready.isEmpty ? "No account has a sign-in the cloud can use right now. " : "Ready: \(ready.joined(separator: ", ")). "
+        if !not.isEmpty { out += "Not ready (sign-in expires within the hour; add it under Accounts › Agents VPS for a lasting one): \(not.joined(separator: ", "))." }
+        return out.trimmed
+    }
+
+    // MARK: the hand-off (willSleep)
+
+    /// The machine's image has it (infra/cloudflare/agents-vps/image). Told that there are no browsers, an agent would not look at the
+    /// page it had made (26 Dec 2026).
+    nonisolated static let ownChrome = "To open and test web pages this machine has a Chrome of its own, without anybody's sign-ins: use the chrome-devtools tools, or google-chrome --headless=new --screenshot."
+
+    /// A command cut off for the move, or for the Mac's sleep, stands in the conversation as "The user doesn't want to proceed with this tool use": the
+    /// agent took that for a no, did nothing more and asked whether it may (seen on 26 Dec 2026).
+    nonisolated static let notDeclined = "A tool call that reads as rejected or interrupted by the user was cut off by the app: the user declined nothing, so run it again if it is still needed, without asking."
+
+    static let cloudPrompt = "The Mac went to sleep in the middle of your turn, so this session moved to a cloud machine (the Agents VPS) with the same conversation and the same files, uncommitted changes included, at the same paths. Background agents, commands and monitors you started have stopped, and tools that only run on the Mac (its browsers with the user's sign-ins, the phone, Coworker Code's own tools, its MCP servers) aren't available here. \(ownChrome) \(notDeclined) Check where things stand, then continue the task from there. \(SessionStore.unfinished)"
+    static let cloudSystem = "You are running on a cloud machine while the user's Mac sleeps. Run commands in the foreground: this run ends when your turn ends, and anything left in the background stops with it. Don't push to remotes or open pull requests unless the conversation already asked for it."
+
+    /// Send to Cloud, from a chat's menu: the hand-off sleep makes, asked for with the Mac awake. The turn goes on on the
+    /// machine; the Mac follows it at once and takes the chat back when the turn ends. A chat that can't go stays here
+    /// and says why; one stopped here that couldn't leave goes straight on here.
+    static let askedPrompt = "The user moved this session to a cloud machine (the Agents VPS) in the middle of your turn, with the same conversation and the same files, uncommitted changes included, at the same paths. Background agents, commands and monitors you started have stopped, and tools that only run on the Mac (its browsers with the user's sign-ins, the phone, Coworker Code's own tools, its MCP servers) aren't available here. \(ownChrome) \(notDeclined) Check where things stand, then continue the task from there. \(SessionStore.unfinished)"
+    static let askedSystem = "You are running on a cloud machine: the user moved this session here from their Mac. Run commands in the foreground: this run ends when your turn ends, and anything left in the background stops with it. Don't push to remotes or open pull requests unless the conversation already asked for it."
+
+    static let stayedPrompt = "Your turn was stopped to move this session to a cloud machine, but it couldn't move, so it stays on the Mac (background agents, commands and monitors you started have stopped). \(notDeclined) Check where things stand, then continue the task from there. \(SessionStore.unfinished)"
+
+    func send(_ s: AgentSession) {
+        guard !inCloud(s), !asking.contains(s.id) else { return }
+        asking.insert(s.id)
+        Task {
+            // The machine first: the first time it takes minutes, and a chat that can't go was stopped for nothing.
+            let why = await ready(s)
+            asking.remove(s.id)
+            if let why {
+                s.append(.note("Can't move to the cloud: \(why.isEmpty ? "its agent hasn't read your message yet. Try again in a moment" : why)."))
+                AppModel.shared.sessions.save()
+                return
+            }
+            let stay = await handOff([s], deadline: Date().addingTimeInterval(240), asked: true)
+            if !stay.contains(where: { $0 === s }), records[s.id] != nil { await follow(s.id) }
+        }
+    }
+
+    /// Hands each session to the cloud; returns the ones that stay (still running ones are stopped by SleepGuard).
+    /// Sessions already stopped for sleep (LidGuard's three minutes) may be passed too. `asked`: Send to Cloud, not sleep.
+    func handOff(_ list: [AgentSession], deadline: Date, asked: Bool = false) async -> [AgentSession] {
+        let stays = asked ? "Can't move to the cloud" : "Stays on this Mac while it sleeps"
+        guard let remote = remote() else {
+            for s in list { s.append(.note("\(stays): the Agents VPS isn't connected (Accounts › Agents VPS).")) }
+            return list
+        }
+        var stay: [AgentSession] = []
+        var go: [AgentSession] = []
+        for s in list {
+            var why = await obstacle(s, on: remote.machine)
+            if why == nil { let ins = await signIns(s); if ins.list.isEmpty { why = ins.why } }
+            guard let why else { go.append(s); continue }
+            if !why.isEmpty { s.append(.note("\(stays): \(why).")) }
+            stay.append(s)
+        }
+        // On its way to another account since it was looked at: it stays, as in obstacle.
+        stay += go.filter(\.limitMoving)
+        go.removeAll(where: \.limitMoving)
+        guard !go.isEmpty else { return stay }
+        // The machine wakes while the local turns stop.
+        let wake = Task { () -> String? in
+            do { try await remote.ensure(waitSeconds: 20); return nil } catch { return error.localizedDescription }
+        }
+        leaving.formUnion(go.map(\.id))
+        for s in go where s.state.busy { s.engine?.interrupt() }
+        for _ in 0..<40 where go.contains(where: { $0.state.busy }) { try? await Task.sleep(nanoseconds: 100_000_000) }
+        // Stop before you send: the CLI ends, so the transcript ends at a finished message.
+        for s in go { AppModel.shared.sessions.retireEngine(s, hard: false) }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        for s in go where s.unbegun { pausedHere(s, "it hadn't begun yet", asked: asked); stay.append(s) }
+        go.removeAll { $0.unbegun }
+        if let err = await wake.value {
+            for s in go { pausedHere(s, "the cloud machine didn't wake: \(err)", asked: asked) }
+            return stay + go
+        }
+        for s in go {
+            guard Date() < deadline else { pausedHere(s, asked ? "it took too long" : "no time left before sleep", asked: asked); stay.append(s); continue }
+            do {
+                // Read now: the turn that was stopped may have ended at a limit.
+                let ins = await signIns(s)
+                guard !ins.list.isEmpty else { throw EngineError(ins.why) }
+                try await baton(s, ins.list, remote, deadline: deadline, asked: asked)
+                leaving.remove(s.id)
+                _ = SleepGuard.shared.takePaused(s.id)
+                s.netPaused = false
+                CloudNotify.handoffStarted(s)
+            } catch {
+                pausedHere(s, error.localizedDescription, asked: asked)
+                stay.append(s)
+            }
+        }
+        AppModel.shared.sessions.saveNow()
+        return stay
+    }
+
+    /// A session that was stopped for the hand-off but couldn't leave: it continues here on wake, or at once when the
+    /// hand-off was Send to Cloud (the Mac is awake).
+    private func pausedHere(_ s: AgentSession, _ why: String, asked: Bool = false) {
+        leaving.remove(s.id)
+        guard asked else {
+            SleepGuard.shared.markPaused(s, note: "Couldn't move to the cloud (\(why.clipped(200))). It continues here when the Mac wakes.")
+            return
+        }
+        s.append(.note("Couldn't move to the cloud (\(why.clipped(200))). It continues here."))
+        guard !s.unbegun else { return }
+        Task { await AppModel.shared.sessions.send(s, Self.stayedPrompt, echo: false) }
+    }
+
+    /// The local transcript of a session: the folder Claude uses for the working folder, in the account's profile.
+    nonisolated static func transcriptPath(home: String, sid: String, cwd: String) -> String? {
+        let fm = FileManager.default
+        let projects = home + "/projects/"
+        for folder in [Self.folderName(Git.realPath(cwd)), Self.folderName(cwd)] {
+            let p = projects + folder + "/" + sid + ".jsonl"
+            if fm.fileExists(atPath: p) { return p }
+        }
+        guard let dirs = try? fm.contentsOfDirectory(atPath: projects) else { return nil }
+        return dirs.map { projects + $0 + "/" + sid + ".jsonl" }.filter { fm.fileExists(atPath: $0) }
+            .max { (Self.mtime($0) ?? .distantPast) < (Self.mtime($1) ?? .distantPast) }
+    }
+
+    /// Claude's transcript folder name for a working folder (SessionStore.projectFolder, usable off the main actor).
+    nonisolated static func folderName(_ cwd: String) -> String {
+        cwd.replacingOccurrences(of: "[^A-Za-z0-9]", with: "-", options: .regularExpression)
+    }
+
+    nonisolated static func mtime(_ p: String) -> Date? { (try? FileManager.default.attributesOfItem(atPath: p))?[.modificationDate] as? Date }
+
+    private func baton(_ s: AgentSession, _ ins: [SignIn], _ remote: CloudRemote, deadline: Date, asked: Bool = false) async throws {
+        guard let sid = s.engineId, let a = AppModel.shared.accounts.account(s.accountId) else { throw EngineError("no transcript") }
+        let cwd = Git.realPath(s.cwd)
+        guard let transcript = Self.transcriptPath(home: a.home, sid: sid, cwd: cwd) else { throw EngineError("its transcript wasn't found") }
+        guard let snap = await GitSync.snapshot(cwd: cwd, id: sid) else { throw EngineError("couldn't take a snapshot of the repository") }
+        if let why = taken(snap.root, on: remote.machine, but: s.id) { throw EngineError(why) }
+        let q = Launcher.q
+        let dir = Self.runsDir + "/" + sid
+        let epoch = (leases[sid] ?? 0) + 1
+        let repoKey = remote.machine + "|" + snap.root
+        // What the machine needs: only what it lacks when it still has the commit checked out last, else a first copy.
+        _ = try await remote.exec("rm -f \(q(dir))/part-* \(q(dir))/talk-*", timeout: 20)
+        var base = try await holds(snap.root, on: remote)
+        if base == nil {
+            if let why = await preseed(root: snap.root, remote: remote, limit: asked ? Self.seedLimit : Self.sleepPayloadLimit) {
+                throw EngineError(asked || !why.hasPrefix("the project is too big") ? why
+                                  : "the project isn't on the cloud machine yet and is too big to copy before sleep. Send one of its chats with Send to Cloud once, and it is there")
+            }
+            base = repos[repoKey]
+        }
+        guard let load = await GitSync.load(snap, base: base) else { throw EngineError("couldn't read what the machine lacks of the project") }
+        defer { try? FileManager.default.removeItem(atPath: load.list) }
+        let most = asked ? Self.seedLimit : Self.sleepPayloadLimit
+        guard load.size <= most else { throw EngineError(asked ? GitSync.TooBig(size: load.size, limit: most).localizedDescription : "the changes are too big to send before sleep (\(load.size / 1_000_000) MB)") }
+        let parts = try await GitSync.stream(load, root: snap.root) { try await remote.putPart(dir + "/" + GitSync.partName($0), $1) }
+        guard Date() < deadline else { throw EngineError(asked ? "it took too long" : "no time left before sleep") }
+        // The conversation as far as it is still read, and its folder (subagents, saved tool results).
+        let folder = Self.folderName(cwd)
+        let talkFrom = CloudTranscript.cut(transcript), talkSent = CloudTranscript.size(transcript) - talkFrom
+        guard asked || talkSent < 150_000_000 else { throw EngineError("the conversation is too long to send before sleep (\(talkSent / 1_000_000) MB)") }
+        let talk = try await CloudTranscript.send(transcript, from: talkFrom) { try await remote.putPart(dir + "/" + CloudTranscript.partName($0), $1) }
+        let there = try await remote.exec("D=\(q(dir)); " + CloudTranscript.landing("\(Self.home)/.claude/projects/\(folder)/\(sid).jsonl", parts: talk), timeout: 120)
+        guard Int(there.stdout.trimmed) == talkSent else { throw EngineError("the conversation didn't arrive whole" + (there.stderr.trimmed.isEmpty ? "" : ": " + there.stderr.trimmed.suffixClipped(160))) }
+        var hasSub = false
+        if let d = await CloudTranscript.folder(transcript, most: asked ? 60_000_000 : 20_000_000) {
+            try await remote.put(dir + "/sub.tgz", d)
+            hasSub = true
+        }
+        try await remote.put(Self.runsDir + "/bin/run.sh", Data(Self.runner.utf8))
+        // The Mac's git identity goes along: the copy's own config is new, and the machine has none, so commits there failed.
+        let name = await Shell.run(Git.exe, ["-C", snap.root, "config", "user.name"], timeout: 10).out.trimmed
+        let email = await Shell.run(Git.exe, ["-C", snap.root, "config", "user.email"], timeout: 10).out.trimmed
+        let prep = try await remote.exec(Self.prepareScript(sid: sid, epoch: epoch, snap: snap, cwd: cwd, parts: parts, sub: hasSub,
+                                                            name: name, email: email), timeout: asked ? 400 : 120)
+        guard prep.stdout.contains("ready") else {
+            throw EngineError("the machine couldn't set up the folder: " + (prep.stdout + prep.stderr).trimmed.suffixClipped(240))
+        }
+        let c = s.config
+        let env = ["CC_CWD": cwd, "CC_REPO": snap.root, "CC_PROMPT": asked ? Self.askedPrompt : Self.cloudPrompt,
+                   "CC_APPEND": ([c.appendSystemPrompt, asked ? Self.askedSystem : Self.cloudSystem, AgentPrompts.rules, AgentPrompts.suggest].filter { !$0.trimmed.isEmpty }).joined(separator: "\n\n"),
+                   "CC_MODEL": c.model, "CC_EFFORT": ModelCatalog.cliEffort(c, .claude),
+                   "CC_MOVED": Self.movedPrompt, "CC_KEYS": ins.map(\.value).joined(separator: "\n")]
+        var cmd = "bash \(q(Self.runsDir + "/bin/run.sh")) \(q(sid)) \(epoch)"
+        if !s.quiet, let push = CloudNotify.machineFinishCommand(title: s.title, session: s.id) { cmd += "; " + push }
+        let pid = try await remote.startDetached(cmd, env: env)
+        leases[sid] = epoch
+        repos[repoKey] = snap.head
+        records[s.id] = Record(session: s.id, sid: sid, machine: remote.machine, epoch: epoch, cwd: cwd, transcript: transcript, git: snap,
+                               started: Date(), queuePaused: s.upNextPaused && !s.upNextFailed, pid: pid,
+                               talkFrom: talkFrom, talkSent: talkSent, home: a.id,
+                               accounts: ins.map(\.account.id), at: 0)
+        save()
+        s.upNextPaused = true
+        let skipped = snap.skipped > 0 ? " (\(snap.skipped) new file\(snap.skipped == 1 ? "" : "s") over 5 MB stayed here)" : ""
+        // Whose sign-ins went along is said: they are your accounts.
+        let next = ins.dropFirst().map(\.account.label)
+        let on = "on \(ins[0].account.label) (\(ins[0].source))" + (next.isEmpty ? "" : ", and at its limit goes on with \(ListFormatter.localizedString(byJoining: next))")
+        if asked {
+            s.banner = "Working in the cloud (Agents VPS · \(remote.machine)). It comes back here when the turn ends."
+            s.append(.note("Sent to the cloud (\(remote.machine)): this turn moved there with its transcript and uncommitted changes" + skipped +
+                           ". It works there \(on). It comes back here when the turn ends."))
+        } else {
+            s.banner = "Working in the cloud (Agents VPS · \(remote.machine)) while the Mac sleeps. It comes back here when the turn ends."
+            s.append(.note("The Mac is going to sleep: this turn moved to the cloud (\(remote.machine)) with its transcript and uncommitted changes" + skipped +
+                           ". It works there \(on). It comes back when the Mac wakes."))
+        }
+    }
+
+    /// Sets the folder up on the machine: lease checked and taken, the repository at the Mac's path brought up to
+    /// date from the parts beside the run, HEAD checked out with S's changes on top as uncommitted edits, the transcript folder in place.
+    nonisolated static func prepareScript(sid: String, epoch: Int, snap: GitSync.Snapshot, cwd: String, parts: Int, sub: Bool,
+                                          name: String = "", email: String = "") -> String {
+        let q = Launcher.q
+        let folder = Self.folderName(cwd)
+        return """
+        set -e
+        D=\(q(runsDir + "/" + sid)); R=\(q(snap.root)); C=\(q(cwd)); P="$HOME/.claude/projects/"\(q(folder))
+        mkdir -p "$D" "$P"
+        exec 9>"$D/.lock"; flock 9
+        cur=$(cat "$D/lease" 2>/dev/null || echo "mac 0"); n=${cur##* }
+        if [ "$n" -ge \(epoch) ]; then echo "stale lease: $cur"; exit 3; fi
+        # The Mac's path is made with sudo; the folder itself must be ours or git (2.34) calls it dubious. Always
+        # chown: `[ -w ]` says yes for a root-owned folder on this container's filesystem.
+        \(GitSync.landing(snap, id: sid, parts: parts, first: false))
+        cd "$R"
+        \(GitSync.checkout(snap))
+        git config user.name \(q(name.isEmpty ? "Coworker Code" : name)); git config user.email \(q(email.isEmpty ? "coworker-code@localhost" : email))
+        # S's files over HEAD's, and the index back on HEAD: what was uncommitted on the Mac is uncommitted here.
+        git read-tree -m -u \(snap.head) \(snap.commit); git reset -q
+        echo \(snap.head) > "$D/base"
+        mkdir -p "$C"
+        \(sub ? "tar xzf \"$D/sub.tgz\" -C \"$P\"" : ":")
+        rm -f "$D/run.log" "$D/run.err" "$D/exit" "$D/w" "$D/back.bundle" "$D/sub.tgz" "$D/stop" "$D/pid"
+        echo "cloud \(epoch)" > "$D/lease"; echo queued > "$D/status"
+        echo ready
+        """
+    }
+
+    static let movedPrompt = "The account this session ran on can't go on (its usage limit, or its sign-in), so the session goes on with another one: same machine, same files, same conversation. Background agents, commands and monitors you started have stopped. \(notDeclined) Check where things stand, then continue the task from where it stopped. \(SessionStore.unfinished)"
+
+    /// The detached runner on the machine: one turn of Claude Code if the lease still says so, on the first sign-in that has
+    /// room, then W and its bundle. `pack` as its third word: only those, for a run that was cut off.
+    static let runner = #"""
+    #!/bin/bash
+    # Coworker Code: one Claude Code turn for a session the Mac handed over (started detached).
+    sid="$1"; epoch="$2"; D="$HOME/.coworker-cloud/$sid"
+    # The sign-ins, in the order it may use them. Read through a pipe and out of this process's environment at once: what
+    # the agent starts sees the one it runs on and none of the others.
+    if [ -n "$CC_KEYS" ]; then
+      exec 8< <(printf '%s\n' "$CC_KEYS"); unset CC_KEYS; exec bash "$0" "$@"
+    fi
+    keys=()
+    if { true <&8; } 2>/dev/null; then while IFS= read -r k <&8; do [ -n "$k" ] && keys+=("$k"); done; exec 8<&-; fi
+    mine() { [ "$(cat "$D/lease" 2>/dev/null)" = "cloud $epoch" ]; }
+    # Why Claude ended before its turn did, read from what it printed since byte $1: "limit", "signin", or nothing.
+    spent() {
+      tail -c +$(($1 + 1)) "$D/run.log" | python3 -I -c '
+    import json, sys
+    last, full = None, False
+    for raw in sys.stdin.buffer:
+        if b"\"result\"" not in raw and b"rate_limit_event" not in raw: continue
+        try: m = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError: continue
+        if not isinstance(m, dict): continue
+        if m.get("type") == "result": last = m
+        if m.get("type") == "rate_limit_event":
+            i = m.get("rate_limit_info") or {}
+            full = i.get("status") == "rejected" and not str(i.get("overageStatus")).startswith("allowed")
+    if last and (last.get("is_error") or last.get("subtype") != "success"):
+        t = str(last.get("result") or last.get("errors") or "").lower()
+        if full or "rate_limit_error" in t or ("limit" in t and ("usage" in t or "reached" in t or "hit your" in t)): print("limit")
+        elif "failed to authenticate" in t or "claude auth login" in t or "invalid api key" in t: print("signin")
+    ' 2>> "$D/run.err"
+    }
+    exec 9>"$D/.lock"; flock 9
+    if ! mine; then echo refused > "$D/status"; exit 3; fi
+    if [ "$3" != pack ]; then echo $$ > "$D/pid"; echo running > "$D/status"; fi
+    exec 9>&-
+    if [ "$3" = pack ]; then
+      [ -s "$D/exit" ] || echo 137 > "$D/exit"
+    elif ! cd "$CC_CWD"; then
+      echo "folder missing" >> "$D/run.err"; echo 1 > "$D/exit"; echo done > "$D/status"; exit 1
+    else
+      n=0; say="$CC_PROMPT"
+      while :; do
+        args=(-p "$say" --resume "$sid" --output-format stream-json --verbose --permission-mode bypassPermissions)
+        [ -n "$CC_MODEL" ] && args+=(--model "$CC_MODEL")
+        [ -n "$CC_EFFORT" ] && args+=(--effort "$CC_EFFORT")
+        [ -n "$CC_APPEND" ] && args+=(--append-system-prompt "$CC_APPEND")
+        touch "$D/run.log"; from=$(($(wc -c < "$D/run.log")))
+        CLAUDE_CODE_OAUTH_TOKEN="${keys[$n]}" claude "${args[@]}" < /dev/null >> "$D/run.log" 2>> "$D/run.err"
+        code=$?
+        why=$(spent "$from")
+        [ -n "$why" ] || break
+        # The next one takes over; not after Stop, nor once the Mac has the session back.
+        if [ $((n + 1)) -ge ${#keys[@]} ] || [ -e "$D/stop" ] || ! mine; then
+          printf '{"type":"coworker_cloud","subtype":"spent","why":"%s"}\n' "$why" >> "$D/run.log"; break
+        fi
+        n=$((n + 1)); say="$CC_MOVED"
+        printf '{"type":"coworker_cloud","subtype":"moved","why":"%s","to":%d}\n' "$why" "$n" >> "$D/run.log"
+      done
+      echo "$code" > "$D/exit"
+    fi
+    keys=(); unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY
+    if [ -n "${CC_REPO:=$4}" ] && cd "$CC_REPO" 2>/dev/null; then
+      base=$(cat "$D/base"); head=$(git rev-parse HEAD)
+      idx=$(mktemp); cp "$(git rev-parse --git-path index)" "$idx" 2>/dev/null || true
+      GIT_INDEX_FILE="$idx" git add -A -- . ':(exclude,glob)**/node_modules' ':(exclude,glob)**/.env' ':(exclude,glob)**/.env.*' 2>> "$D/run.err"
+      tree=$(GIT_INDEX_FILE="$idx" git write-tree); rm -f "$idx"
+      w=$(git -c user.name="Coworker Code" -c user.email=coworker-code@localhost -c commit.gpgsign=false commit-tree "$tree" -p "$head" -m "Coworker Code: the cloud turn's result")
+      git update-ref "refs/coworker/w/$sid" "$w"
+      git bundle create -q "$D/back.bundle" "refs/coworker/w/$sid" "^$base" 2>> "$D/run.err" && echo "$w $head" > "$D/w"
+    fi
+    echo done > "$D/status"
+    """#
+
+    /// What the Mac asks each time: the run's state, its exit code, the size of its log, then the log from `offset`. A run whose
+    /// process is gone (the machine restarted under it) would say "running" for ever: it reads "died". `most`: how much of the log.
+    nonisolated static func pollScript(dir: String, offset: Int, most: Int = CloudHandoff.chunk) -> String {
+        """
+        D=\(Launcher.q(dir)); s=$(cat "$D/status" 2>/dev/null || echo none); p=$(cat "$D/pid" 2>/dev/null)
+        if [ "$s" = running ] && [ -n "$p" ] && ! grep -qa run.sh "/proc/$p/cmdline" 2>/dev/null; then s=$(cat "$D/status"); [ "$s" = running ] && s=died; fi
+        printf '%s %s %s\\n' "$s" "$(cat "$D/exit" 2>/dev/null || echo -)" "$(stat -c %s "$D/run.log" 2>/dev/null || echo 0)"; tail -c +\(offset + 1) "$D/run.log" 2>/dev/null | head -c \(most)
+        """
+    }
+
+    // MARK: following the cloud run, and taking it back
+
+    nonisolated static let chunk = 2_000_000
+
+    /// A poll of `most` bytes from `offset` brought no whole line, though the log goes on: read on from where, and how much at once.
+    /// One line longer than that (a picture in it) needs a bigger piece; one over 64 MB is passed over. Half a line at the end of a
+    /// run that is over never gets its other half: it counts as read. The chat waited for it for good, "working in the cloud".
+    nonisolated static func stuck(_ p: Poll, offset: Int, most: Int) -> (offset: Int, most: Int) {
+        guard p.consumed == 0, p.size > offset else { return (offset, chunk) }
+        if p.size - offset > most { return most < 64_000_000 ? (offset, min(most * 2, 64_000_000)) : (offset + most, most) }
+        return ["done", "refused", "died"].contains(p.status) ? (p.size, chunk) : (offset, most)
+    }
+
+    /// The Mac woke: follow every session that is in the cloud.
+    func macWoke() {
+        for id in records.keys { Task { try? await Task.sleep(nanoseconds: 3_000_000_000); await follow(id) } }
+    }
+
+    /// At launch: sessions still in the cloud (the app quit or was updated meanwhile) are followed again.
+    func start() {
+        guard Lifecycle.isPrimary else { return }
+        for id in records.keys { Task { await follow(id) } }
+    }
+
+    /// What one poll of the run says. Pure, so `--units` can check it.
+    struct Poll: Equatable {
+        var status: String
+        var exit: Int?
+        var size: Int
+        var lines: [String]
+        var consumed: Int   // bytes of the whole lines in this chunk
+    }
+
+    nonisolated static func parsePoll(_ out: String) -> Poll? {
+        guard let nl = out.firstIndex(of: "\n") else { return nil }
+        let head = out[..<nl].split(separator: " ").map(String.init)
+        guard head.count == 3 else { return nil }
+        var body = String(out[out.index(after: nl)...])
+        // Only whole lines: the chunk may end in the middle of one.
+        if let last = body.lastIndex(of: "\n") { body = String(body[...last]) } else { body = "" }
+        let lines = body.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
+        return Poll(status: head[0], exit: Int(head[1]), size: Int(head[2]) ?? 0, lines: lines, consumed: body.utf8.count)
+    }
+
+    /// Follows a cloud run: shows its output in the chat as it comes, and takes the session back when it ends.
+    func follow(_ id: UUID) async {
+        guard !following.contains(id) else { return }
+        following.insert(id)
+        defer { following.remove(id) }
+        var wait: UInt64 = 3
+        var wake = true
+        var most = Self.chunk
+        while let r = records[id] {
+            guard let s = AppModel.shared.sessions.session(id) else { records[id] = nil; save(); return }
+            guard let remote = remoteFor(r) else { s.banner = "In the cloud; connect the Agents VPS to follow it."; return }
+            let cmd = Self.pollScript(dir: Self.runsDir + "/" + r.sid, offset: r.offset, most: most)
+            do {
+                // A machine that slept after the turn wakes for this (once, and again after an error).
+                if wake { try await remote.ensure(waitSeconds: 30); wake = false }
+                let out = try await remote.exec(cmd, timeout: most > Self.chunk ? 180 : 60)
+                guard let p = Self.parsePoll(out.stdout) else { throw EngineError("unexpected answer from the machine") }
+                wait = 3
+                let engine = replay[id] ?? ClaudeEngine(session: s)
+                replay[id] = engine
+                for l in p.lines where !l.trimmed.isEmpty && !heard(l, s) { engine.replay(l) }
+                if p.consumed > 0 { records[id]?.offset += p.consumed; save() }
+                let next = Self.stuck(p, offset: r.offset, most: most)
+                most = next.most
+                if next.offset > r.offset { records[id]?.offset = next.offset; save() }
+                if !(s.banner ?? "").hasPrefix("Working in the cloud") {
+                    s.banner = "Working in the cloud (Agents VPS · \(r.machine)). It comes back here when the turn ends."
+                }
+                let caughtUp = (records[id]?.offset ?? 0) >= p.size
+                if (p.status == "done" || p.status == "refused") && caughtUp {
+                    await pullBack(id, p.status == "refused" ? .refused : .ended, exit: p.exit)
+                    return
+                }
+                if p.status == "died" && caughtUp {
+                    // What it had done by then is packed as at the end of a run; the next poll finds it done.
+                    let q = Launcher.q
+                    _ = try await remote.exec("bash \(q(Self.runsDir + "/bin/run.sh")) \(q(r.sid)) \(r.epoch) pack \(q(r.git?.root ?? ""))", timeout: 120)
+                    continue
+                }
+                if ["none", "queued"].contains(p.status) && Date().timeIntervalSince(r.started) > 120 {
+                    // The run's folder is gone (the machine was reset), or it never began: nothing ran that can come back.
+                    await pullBack(id, p.status == "none" ? .lost : .refused)
+                    return
+                }
+            } catch {
+                s.banner = "In the cloud; can't reach the machine right now (\(error.localizedDescription.clipped(80))). Trying again."
+                wait = min(wait * 2, 30)
+                wake = true
+            }
+            try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
+        }
+    }
+
+    private func remoteFor(_ r: Record) -> CloudRemote? {
+        guard var x = remote() else { return nil }
+        x.machine = r.machine
+        return x
+    }
+
+    /// The cloud turn ended: transcript and git result back, lease back, session back.
+    enum Fate { case ended, refused, lost }
+
+    func pullBack(_ id: UUID, _ fate: Fate = .ended, exit: Int? = 0) async {
+        guard let r = records[id], let remote = remoteFor(r), let s = AppModel.shared.sessions.session(id) else { return }
+        let dir = Self.runsDir + "/" + r.sid
+        let q = Launcher.q
+        var notes: [String] = []
+        var ok = true
+        // None runs here while the cloud works. One that does all the same would write into the conversation that is added to below.
+        if s.engine != nil { AppModel.shared.sessions.retireEngine(s, hard: true) }
+        do {
+            if fate == .ended {
+                // What was said there, added to the conversation here.
+                let folder = Self.folderName(r.cwd), file = "\(Self.home)/.claude/projects/\(folder)/\(r.sid).jsonl"
+                let from = r.talkFrom ?? 0, sent = r.talkSent ?? 0
+                let left = try await remote.exec("D=\(q(dir)); " + CloudTranscript.leaving(file, sent: sent, mark: sent > 0 ? CloudTranscript.mark(r.transcript, end: from + sent, sent: sent) : "none"), timeout: 300)
+                if left.ok, let d = try await remote.get(dir + "/talk-back.gz") {
+                    // Not while it is being copied to another account.
+                    await s.road.enter()
+                    defer { s.road.leave() }
+                    try await CloudTranscript.rejoin(r.transcript, keep: left.stdout.trimmed == "added" ? from + sent : from, packed: d)
+                }
+                let sub = try await remote.exec("D=\(q(dir)); cd \"$HOME/.claude/projects/\"\(q(folder)) 2>/dev/null && [ -d \(q(r.sid)) ] && [ -n \"$(find \(q(r.sid)) -type f -newer \"$D/base\" | head -1)\" ] && find \(q(r.sid)) -type f -newer \"$D/base\" -print0 | tar czf \"$D/sub-back.tgz\" --null -T - && echo yes", timeout: 60)
+                if sub.stdout.contains("yes"), let d = try await remote.get(dir + "/sub-back.tgz") {
+                    let tgz = NSTemporaryDirectory() + "coworker-sub-back-\(UUID().uuidString).tgz"
+                    try d.write(to: URL(fileURLWithPath: tgz))
+                    _ = await Shell.run("/usr/bin/tar", ["xzf", tgz, "-C", (r.transcript as NSString).deletingLastPathComponent], timeout: 60)
+                    try? FileManager.default.removeItem(atPath: tgz)
+                }
+                if let snap = r.git {
+                    let wline = String(decoding: try await remote.get(dir + "/w") ?? Data(), as: UTF8.self).trimmed
+                        .split(separator: " ").map(String.init)
+                    if wline.count == 2, let bundle = try await remote.get(dir + "/back.bundle") {
+                        let file = URL(fileURLWithPath: NSTemporaryDirectory() + "coworker-back-\(UUID().uuidString).bundle")
+                        try bundle.write(to: file)
+                        defer { try? FileManager.default.removeItem(at: file) }
+                        switch await GitSync.apply(bundle: file, snapshot: snap, id: r.sid, w: wline[0], cloudHead: wline[1]) {
+                        case .applied(let commits, let files):
+                            notes.append("its changes are in your files (\(files) file\(files == 1 ? "" : "s")" +
+                                         (commits > 0 ? ", \(commits) commit\(commits == 1 ? "" : "s") made in the cloud" : "") + ")")
+                            if commits > 0 { repos[r.machine + "|" + snap.root] = wline[1] }
+                        case .branch(let name, let why):
+                            notes.append("\(why), so its work is on the branch \(name) and your files were left as they are")
+                        case .nothing:
+                            notes.append("no files changed there")
+                        case .failed(let msg):
+                            ok = false
+                            notes.append("its changes weren't applied: \(msg)")
+                        }
+                    } else {
+                        ok = false
+                        let err = String(decoding: try await remote.get(dir + "/run.err") ?? Data(), as: UTF8.self).trimmed
+                        notes.append("the cloud didn't leave a git result" + (err.isEmpty ? "" : ": " + err.suffixClipped(200)))
+                    }
+                    await GitSync.cleanUp(root: snap.root, id: r.sid)
+                }
+                // You put the chat on another account meanwhile: that profile needs the cloud's conversation too.
+                if let home = r.home, home != s.accountId, s.provider == .claude {
+                    await s.road.enter()
+                    await AppModel.shared.sessions.copyClaudeTranscript(sessionId: r.sid, from: home, to: s.accountId, fromCwd: s.cwd)
+                    s.road.leave()
+                }
+            } else {
+                // One that never began changed nothing; one that is gone took what it had done along.
+                ok = fate == .refused
+                notes.append(ok ? "nothing had changed there" : "what it had done there is lost")
+            }
+            // The lease comes back: a run that never started can't start any more.
+            _ = try await remote.exec("D=\(q(dir)); mkdir -p \"$D\"; exec 9>\"$D/.lock\"; flock 9; echo 'mac \(r.epoch + 1)' > \"$D/lease\"; rm -f \"$D/back.bundle\" \"$D/sub-back.tgz\" \"$D/talk-back.gz\"", timeout: 30)
+        } catch {
+            // Can't reach the machine or a file failed: keep the record and try again.
+            s.banner = "The cloud turn ended, but bringing it back failed (\(error.localizedDescription.clipped(100))). Trying again."
+            Task { try? await Task.sleep(nanoseconds: 15_000_000_000); await self.follow(id) }
+            return
+        }
+        leases[r.sid] = r.epoch + 1
+        records[id] = nil
+        replay[id] = nil
+        save()
+        if s.state.busy { s.state = .idle }
+        s.engine = nil
+        s.banner = nil
+        let mine = AppModel.shared.accounts
+        let names = r.accounts.map { $0.prefix((r.at ?? 0) + 1).map { mine.account($0)?.label ?? "an account" } } ?? []
+        // Not one that went to another agent meanwhile, or began a new conversation.
+        let why = s.provider == .claude && s.engineId == r.sid ? Self.unfinished(r, exit: exit, fate: fate, names: names) : nil
+        s.append(.note((why.map { "Back on this Mac: \($0). It goes on here" } ?? "Back on this Mac after the cloud turn") +
+                       (notes.isEmpty ? "." : (why == nil ? ": " : "; ") + notes.joined(separator: "; ") + ".")))
+        s.upNextPaused = r.queuePaused
+        AppModel.shared.sessions.save()
+        CloudNotify.cameBack(s, ok: ok)
+        if let why { goOnHere(s, Self.backPrompt(why, notes), limit: r.spent == "limit" ? r.said ?? "Usage limit reached" : nil) }
+        else { AppModel.shared.sessions.sendNextQueued(s) }
+    }
+
+    // MARK: hooks from SessionStore
+
+    /// A message for a session in the cloud waits for it to come back (Coworker Code's own resume prompts are
+    /// dropped: the cloud run continues the turn already). True when it was held.
+    func hold(_ s: AgentSession, _ said: [QueuedMessage], echo: Bool) -> Bool {
+        guard inCloud(s) else { return false }
+        if echo {
+            for m in said { AppModel.shared.sessions.enqueue(s, m.text, images: m.images, program: true) }
+            s.append(.note("Queued: this chat is working in the cloud. The message sends when it is back on this Mac."))
+        }
+        return true
+    }
+
+    /// Stop on a session in the cloud stops the cloud run (what it did so far still comes back).
+    func stopCloud(_ s: AgentSession) -> Bool {
+        guard let r = records[s.id], let remote = remoteFor(r) else { return false }
+        note(s.id) { $0.stopped = true }
+        Task {
+            // The mark first: a run that just changes its account doesn't start again.
+            _ = try? await remote.exec("touch \(Launcher.q(Self.runsDir + "/" + r.sid + "/stop")); pkill -TERM -f -- \(Launcher.q("--resume " + r.sid)) || true", timeout: 30)
+            s.append(.note("Stopping the cloud run. What it did so far comes back here."))
+        }
+        return true
+    }
+
+    /// After a local turn: a repository the machine has never had is copied there once, so a hand-off at sleep only
+    /// sends a small bundle.
+    func turnEnded(_ s: AgentSession) {
+        guard Lifecycle.isPrimary, UserDefaults.standard.bool(forKey: CloudPrefs.handoff), !inCloud(s), s.provider == .claude,
+              AppModel.shared.accounts.account(s.accountId)?.host == nil, let remote = remote() else { return }
+        Task {
+            guard let (root, _) = await Git.root(of: s.cwd) else { return }
+            let key = remote.machine + "|" + root
+            guard repos[key] == nil, Date().timeIntervalSince(preseeded[key] ?? .distantPast) > 12 * 3600 else { return }
+            preseeded[key] = Date()
+            await preseed(root: root, remote: remote, limit: Self.aheadLimit)
+        }
+    }
+
+    func forget(_ root: String, on machine: String) { repos[machine + "|" + root] = nil; save() }
+    func known(on machine: String) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: repos.filter { $0.key.hasPrefix(machine + "|") }.map { (String($0.key.dropFirst(machine.count + 1)), $0.value) })
+    }
+    func learned(_ root: String, _ head: String, on machine: String) { repos[machine + "|" + root] = head; save() }
+}

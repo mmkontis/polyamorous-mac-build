@@ -1,0 +1,108 @@
+# Compiles Polyamorous for Mac and runs its suites on GitHub's Macs, so that the Mac people work on stays free for them.
+# publish.sh (away) puts this file and the source into a private repository of their own and fetches what comes out. The program leaves
+# here unsigned: signing, Apple's check and the upload happen on the Mac that has the keys. There is no secret in this repository.
+name: Polyamorous for Mac
+
+on:
+  push:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # What a run does stands in its commit's message (publish.sh, away): "+suites" also tests, "program-from:RUN" tests what that run
+  # compiled, "only:units,window" runs only those.
+  build:
+    name: Build
+    if: ${{ !contains(github.event.head_commit.message, 'program-from:') }}
+    runs-on: xcode-27
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+      - name: The same Xcode as at home
+        run: |
+          source .github/versions.env
+          x=/Applications/Xcode_$XCODE.app
+          [ -d "$x" ] || { echo "::error::Xcode $XCODE is not on this runner"; ls -d /Applications/Xcode*; exit 1; }
+          echo "DEVELOPER_DIR=$x/Contents/Developer" >> "$GITHUB_ENV"
+      - name: Compile
+        run: COMPILE_ONLY=1 CUT_WAIT=5 ./build.sh
+      - name: Pack
+        run: |
+          mkdir -p out/program
+          cp .build/release/CoworkerCode out/program/
+          ditto .build/release/Sparkle.framework out/program/Sparkle.framework
+          echo "$GITHUB_SHA" > out/program/built-from
+          tar -czf out/program.tgz -C out/program .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: program
+          path: out/program.tgz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  suites:
+    name: Suites ${{ matrix.row }}
+    needs: build
+    if: ${{ !cancelled() && (github.ref_name == 'main' || contains(github.event.head_commit.message, '+suites')) && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    # The windows on the macOS most people have; its Macs are sometimes all taken (publish.sh asks again), those with macOS 27 hardly ever.
+    # On macOS 27 a press on a side panel's tab moves the window (8 checks of `window`, 28 Dec 2026).
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Two Macs, not one for each few suites: waiting for a free one takes longer than the suites do.
+          - { row: 1, on: xcode-27, suites: codex units tag memory handoff uploads scripted machines }
+          - { row: 2, on: macos-26, suites: window slim branch crew drag move-drag account-drag }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Which program
+        id: program
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: echo "run=$(sed -n 's/.*program-from:\([0-9][0-9]*\).*/\1/p' <<<"$MESSAGE" | head -1 | grep . || echo "$GITHUB_RUN_ID")" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          name: program
+          path: out
+          run-id: ${{ steps.program.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: The real engines, in the versions used at home
+        run: |
+          source .github/versions.env
+          curl -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE" & a=$!
+          npm install -g --no-fund --no-audit "@openai/codex@$CODEX" & b=$!
+          wait $a; wait $b
+          "$HOME/.local/bin/claude" --version; codex --version
+      - name: Suites
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          only=$(sed -n 's/.*only:\([a-z,-]*\).*/\1/p' <<<"$MESSAGE" | head -1); want=
+          for n in ${{ matrix.suites }}; do if [ -z "$only" ] || [[ ",$only," == *",$n,"* ]]; then want="$want $n"; fi; done
+          [ -n "$want" ] || { echo "none of these is asked for"; exit 0; }
+          # The project that stands over the made-up ones in the list at home (move-drag lets go under it).
+          mkdir -p out/program out/results /private/tmp/claude-501 ~/Projects/HumanlikeAI
+          # Without a trackpad macOS shows scroll bars all the time, which takes room that the pages at home have.
+          defaults write -g AppleShowScrollBars -string WhenScrolling
+          tar -xzf out/program.tgz -C out/program
+          ./publish.sh _row "$PWD/out/program/CoworkerCode" "$PWD" "$PWD/out/results" $want
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-${{ matrix.row }}
+          path: out/results
+          retention-days: 3
+          overwrite: true
