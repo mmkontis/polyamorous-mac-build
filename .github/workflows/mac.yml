@@ -1,0 +1,15 @@
+name: Which Macs are free
+on: push
+permissions:
+  contents: read
+jobs:
+  free:
+    strategy:
+      fail-fast: false
+      matrix:
+        on: [macos-14, macos-15, macos-26, xcode-27, macos-latest]
+    name: ${{ matrix.on }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 2
+    steps:
+      - run: sw_vers; sysctl -n hw.ncpu hw.memsize; ls -d /Applications/Xcode_2*.app
