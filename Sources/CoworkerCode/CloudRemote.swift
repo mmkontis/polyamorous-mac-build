@@ -1,0 +1,137 @@
+import Foundation
+
+/// One Agents VPS machine, as the cloud hand-off uses it: commands (waited for, or started detached so they keep
+/// running after this Mac goes to sleep) and files, through the machine daemon behind the humanlike-agents Worker
+/// (`/v1/machines/<key>/api/exec` and `/api/files`). The project key comes from the Keychain (AgentsVPS) and is only
+/// ever sent in the authorization header; nothing here logs it.
+struct CloudRemote: Sendable {
+    var base: String
+    var key: String
+    var machine: String
+    var owner: String
+    /// Tests: a folder on this Mac stands for the machine. Its commands run here, with the machine's paths turned into those of that folder.
+    struct Stand: Sendable {
+        var env: [String: String], paths: [String: String]
+        func at(_ s: String) -> String { paths.sorted { $0.key.count > $1.key.count }.reduce(s) { $0.replacingOccurrences(of: $1.key, with: $1.value) } }
+    }
+    var stand: Stand?
+
+    @MainActor static func current(machine: String) -> CloudRemote? {
+        let vps = AppModel.shared.vps
+        guard let key = vps.key, !key.isEmpty else { return nil }
+        return CloudRemote(base: vps.url, key: key, machine: machine, owner: vps.owner)
+    }
+
+    struct Out: Sendable {
+        var stdout: String
+        var stderr: String
+        var code: Int
+        var ok: Bool { code == 0 }
+    }
+
+    /// The biggest one there is: what goes there is the heavy work, of several chats at once. A machine that runs keeps its size until it wakes the next time.
+    static let size: JSON = ["vcpu": 4, "memoryMib": 12_288, "diskMb": 20_000]
+
+    /// Starts or wakes the machine and waits until it answers (a wake from its disk snapshot takes about a second).
+    func ensure(waitSeconds: Int = 60) async throws {
+        if stand != nil { return }
+        let body: JSON = ["owner": owner, "display": "headless", "size": Self.size, "persist": "disk", "idleMinutes": 20,
+                          "waitSeconds": waitSeconds]
+        _ = try await AgentsVPS.call(base, key, "POST", "/v1/machines/" + machine, body: body, timeout: TimeInterval(waitSeconds + 30))
+    }
+
+    /// The machine's state without waking it (nil when it doesn't exist or can't be reached).
+    func state() async -> String? {
+        guard let r = try? await AgentsVPS.call(base, key, "GET", "/v1/machines/" + machine, timeout: 20) as? JSON else { return nil }
+        return r.s("state") ?? r.s("phase") ?? r.d("machine")?.s("state") ?? "unknown"   // the service says "phase"
+    }
+
+    /// A command through bash on the machine, waited for. Env values (a token) go only in the request body.
+    func exec(_ cmd: String, env: [String: String] = [:], timeout: TimeInterval = 120) async throws -> Out {
+        if let stand {
+            let r = await Shell.run("/bin/bash", ["-c", stand.at(cmd)], env: stand.env.merging(env) { $1 }, cwd: "/tmp", timeout: timeout)
+            return Out(stdout: r.out, stderr: r.err, code: r.ok ? 0 : 1)
+        }
+        let body: JSON = ["cmd": cmd, "env": env, "timeout_ms": Int(timeout * 1000), "stream": false]
+        let r = try await AgentsVPS.call(base, key, "POST", "/v1/machines/\(machine)/api/exec", body: body, timeout: timeout + 30)
+        guard let j = r as? JSON else { throw EngineError("Agents VPS: unexpected answer to a command.") }
+        return Out(stdout: j.s("stdout") ?? "", stderr: j.s("stderr") ?? "", code: Int(j.n("exit_code") ?? -1))
+    }
+
+    /// Starts a command detached (its own process group, output to a log): it keeps running when this Mac drops the
+    /// connection or sleeps. Returns the process id on the machine.
+    func startDetached(_ cmd: String, env: [String: String] = [:]) async throws -> Int {
+        if stand != nil { _ = try await exec(cmd, env: env); return 1 }
+        let body: JSON = ["cmd": cmd, "env": env, "background": true]
+        let r = try await AgentsVPS.call(base, key, "POST", "/v1/machines/\(machine)/api/exec", body: body, timeout: 60)
+        guard let pid = (r as? JSON)?.n("pid") else { throw EngineError("Agents VPS: the run didn't start.") }
+        return Int(pid)
+    }
+
+    private func filesURL(_ path: String) throws -> URL {
+        var c = URLComponents(string: base + "/v1/machines/\(machine)/api/files")
+        c?.queryItems = [URLQueryItem(name: "path", value: path)]
+        guard let u = c?.url else { throw EngineError("Bad VPS address.") }
+        return u
+    }
+
+    /// Writes a file on the machine (parents made). Large files go up in 32 MB parts and are joined there.
+    func put(_ path: String, _ data: Data) async throws {
+        let part = 32 << 20
+        if data.count <= part { try await putOne(path, data); return }
+        var parts: [String] = []
+        var i = 0
+        while i * part < data.count {
+            let p = "\(path).part\(String(format: "%04d", i))"
+            try await putOne(p, data.subdata(in: (i * part)..<min(data.count, (i + 1) * part)))
+            parts.append(p)
+            i += 1
+        }
+        let q = Launcher.q
+        let join = "cat " + parts.map(q).joined(separator: " ") + " > \(q(path)) && rm -f " + parts.map(q).joined(separator: " ")
+        let r = try await exec(join, timeout: 300)
+        guard r.ok else { throw EngineError("Agents VPS: couldn't join an upload: " + r.stderr.trimmed.clipped(200)) }
+    }
+
+    /// One part of many: tried three times, for a first copy is a hundred of them and more.
+    func putPart(_ path: String, _ data: Data) async throws {
+        for wait in [1, 4] as [UInt64] {
+            do { try await putOne(path, data); return } catch is CancellationError { throw CancellationError() } catch { try await Task.sleep(nanoseconds: wait * 1_000_000_000) }
+        }
+        try await putOne(path, data)
+    }
+
+    private func putOne(_ path: String, _ data: Data) async throws {
+        if let stand {
+            let u = URL(fileURLWithPath: stand.at(path))
+            try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: u)
+            return
+        }
+        var r = URLRequest(url: try filesURL(path))
+        r.httpMethod = "PUT"
+        r.timeoutInterval = 300
+        r.setValue("Bearer " + key, forHTTPHeaderField: "authorization")
+        r.setValue("application/octet-stream", forHTTPHeaderField: "content-type")
+        let (_, resp) = try await URLSession.shared.upload(for: r, from: data)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else { throw EngineError("Agents VPS: upload failed (HTTP \(code)).") }
+    }
+
+    /// A file's bytes from the machine; nil when it isn't there.
+    func get(_ path: String) async throws -> Data? {
+        if let stand { return try? Data(contentsOf: URL(fileURLWithPath: stand.at(path))) }
+        var r = URLRequest(url: try filesURL(path))
+        r.timeoutInterval = 300
+        r.setValue("Bearer " + key, forHTTPHeaderField: "authorization")
+        let (data, resp) = try await URLSession.shared.data(for: r)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 404 { return nil }
+        guard (200..<300).contains(code) else { throw EngineError("Agents VPS: download failed (HTTP \(code)).") }
+        return data
+    }
+
+    func delete() async -> Bool {
+        (try? await AgentsVPS.call(base, key, "DELETE", "/v1/machines/" + machine, timeout: 60)) != nil
+    }
+}
