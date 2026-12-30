@@ -1,0 +1,8 @@
+# What the source may not carry into the public build copy (publish.sh, checked): gitleaks' own rules, without the few marks that are no secrets.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Sparkle's public key, a public constant of Edge's speech service, and made-up keys in tests"
+regexTarget = "line"
+regexes = ['''ED_KEY="9da3VLNhFcE9ohIWFdlI2dSDZPGHopuM5QMV7c7NvFo="''', '''Edge's public client constant''', '''AKIAABCDEFGHIJKLMNOP''', '''AKIAIOSFODNN7EXAMPLE''']
