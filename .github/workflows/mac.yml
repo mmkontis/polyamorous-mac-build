@@ -1,0 +1,59 @@
+# Compiles Polyamorous for Mac and runs its suites on GitHub's Macs, so that the Mac people work on stays free for them.
+# publish.sh (away) puts this file and the source into a private repository of their own and fetches what comes out. The program leaves
+# here unsigned: signing, Apple's check and the upload happen on the Mac that has the keys. There is no secret in this repository.
+name: Polyamorous for Mac
+
+on:
+  push:
+
+permissions:
+  contents: read
+  actions: read
+
+# A newer send of a private copy ends the older one. A release is never ended by the next: its tests still run when it is out.
+concurrency:
+  group: ${{ github.ref_name == 'main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  look:
+    name: Look ${{ matrix.how }}
+    runs-on: macos-26
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        how: [all, all-relay, after, after-relay]
+    steps:
+      - uses: actions/checkout@v7
+      - name: The program that is out and the engine
+        run: |
+          source .github/versions.env
+          (npm install -g --no-fund --no-audit "@openai/codex@$CODEX") & a=$!
+          case "${{ matrix.how }}" in *) curl -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE";; esac
+          mkdir -p out/dmg out/program out/look out/results /private/tmp/claude-501
+          curl -fsSL --retry 6 "https://media.humanlike.co/coworker-code/Coworker-Code-0.1.0-106.dmg" -o out/app.dmg
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint out/dmg out/app.dmg; app="out/dmg/Coworker Code.app/Contents"
+          cp "$app/MacOS/CoworkerCode" out/program/; ditto "$app/Frameworks/Sparkle.framework" out/program/Sparkle.framework; hdiutil detach -quiet out/dmg || true
+          codesign -f -s - -i CoworkerCode out/program/CoworkerCode; wait $a
+      - name: Its first answer
+        run: |
+          js=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$(command -v codex)"); exe=$(find "${js%/bin/codex.js}" -path '*darwin-arm64*' -name codex -type f | head -1); echo "$exe"
+          time codex --version
+          if [ "${{ matrix.how }}" != "${{ matrix.how }}x" ] && [[ "${{ matrix.how }}" == *relay ]]; then mv "$exe" "$exe.real"
+            printf '#!/bin/bash\nLOOK_REAL=%q LOOK_LOG=%q exec python3 %q "$@"\n' "$exe.real" "$PWD/out/look" "$PWD/tests/github/slow-start.py" > "$exe"; chmod +x "$exe"; fi
+          also=; case "${{ matrix.how }}" in after*) also=scripted;; esac
+          bash tests/github/watch.sh "$PWD/out/look" &
+          AGENTS_NOT=memory ./publish.sh _suites "$PWD/out/program/CoworkerCode" "$PWD" "$PWD/out/results" codex $also &
+          for i in $(seq 1 480); do grep -q "MCP servers" out/results/codex.txt 2>/dev/null && break; sleep 1; done; sleep 2
+          head -20 out/results/codex.txt; cp out/results/* out/look/
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: look-${{ matrix.how }}
+          path: out/look
+          retention-days: 1
