@@ -1,0 +1,294 @@
+# Which suites run through the code of which file, measured by ./publish.sh covers (tests/github/covers.py). Not written by hand.
+AccountDragTest.swift account-drag
+AccountOrder.swift account-drag codex machines scripted slim units
+AccountOrderTests.swift units
+AccountShots.swift account-drag
+AccountStrip.swift account-drag branch codex machines scripted slim tag units window
+Accounts.swift account-drag branch codex crew drag handoff machines move-drag scripted slim tag units window
+AccountsView.swift account-drag codex crew drag handoff machines move-drag scripted slim tag units window
+ActivityMonitor.swift codex machines memory scripted slim units window
+AdminInbox.swift units window
+AgentAsks.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+AgentCards.swift codex machines scripted units window
+AgentFiles.swift units
+AgentPage.swift units
+AgentScreens.swift codex machines scripted units
+AgentScreensTests.swift units
+AgentShots.swift units
+AgentTests.swift units
+AgentsTest.swift codex machines scripted
+Answer.swift account-drag branch codex machines move-drag scripted slim tag units window
+AntigravityEngine.swift units
+App.swift account-drag branch codex crew drag handoff machines move-drag scripted slim tag units window
+AppVersion.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+AppsShots.swift -
+ArtifactWidgets.swift branch move-drag scripted slim tag units window
+Artifacts.swift branch codex machines move-drag scripted slim tag units window
+Attachments.swift branch codex move-drag scripted slim tag units window
+AutoContinue.swift branch move-drag scripted slim tag units window
+AutoContinueShots.swift window
+AutoContinueTests.swift units
+Bench.swift -
+Beside.swift codex machines scripted units window
+BoxShots.swift -
+BoxTests.swift units
+BranchClicks.swift branch
+BranchPanel.swift branch move-drag slim tag units window
+BranchTests.swift units
+Brand.swift units window
+Browser.swift codex machines scripted window
+BrowserBench.swift -
+BrowserView.swift window
+Browsers.swift slim tag window
+BugReport.swift account-drag branch move-drag slim units window
+CLIUpdater.swift units window
+ChatFilesTests.swift units
+ChatRecovery.swift units
+ChatRows.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+ChatSearch.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+ChatShots.swift -
+ChatTagTests.swift tag units
+ChatTags.swift account-drag branch codex machines move-drag scripted slim tag units window
+ChatWindow.swift move-drag slim tag units window
+Checklist.swift branch codex move-drag scripted slim tag units window
+ChecklistTests.swift units
+ClaudeEngine.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+CloseKey.swift units window
+CloudFamily.swift slim units
+CloudFamilyTests.swift handoff units
+CloudGitHub.swift handoff units
+CloudGitHubTests.swift account-drag handoff units
+CloudHandoff.swift account-drag branch codex crew handoff machines move-drag scripted slim tag units window
+CloudHandoffTests.swift handoff units
+CloudNotify.swift units
+CloudRelay.swift units
+CloudRelayTests.swift handoff units
+CloudRemote.swift -
+CloudSettings.swift window
+CloudTests.swift handoff units
+CloudTranscript.swift handoff
+CodexEngine.swift codex handoff units
+CodexModels.swift codex slim units window
+CodexRPC.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+CodexThreads.swift codex machines scripted units
+ColorMesh.swift units window
+Column.swift account-drag branch codex crew drag move-drag scripted slim tag units window
+CompareView.swift units
+Components.swift branch codex move-drag scripted slim tag units window
+Composer.swift branch move-drag scripted slim tag units window
+ContextTests.swift units
+CoworkerMCP.swift codex crew machines scripted units
+CrossSelect.swift account-drag branch move-drag slim tag units window
+DelayTests.swift units
+DelayWatch.swift codex scripted slim units window
+Delays.swift codex scripted slim units window
+DelaysView.swift units
+Deploys.swift units window
+DescribedChats.swift tag units
+Diagnostics.swift branch move-drag scripted slim tag units window
+Dock.swift account-drag branch move-drag slim tag units window
+DockIcon.swift codex units window
+DockTabs.swift branch tag units window
+DoneToastTests.swift units
+DoneToasts.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+DotShots.swift -
+Drafts.swift branch move-drag scripted slim tag units window
+DriveSignIn.swift units
+EmployeeTests.swift crew units
+Employees.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+EngineTests.swift codex scripted units
+Fan.swift branch codex handoff machines move-drag scripted slim tag units window
+FileLinks.swift tag units window
+FileOnPage.swift move-drag slim tag units window
+FilePageTests.swift units
+FileSizes.swift slim tag units window
+FindAndCompact.swift branch move-drag scripted slim tag units window
+Finished.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+FinishedTests.swift units
+FirstRunCat.swift units
+FirstRunCatLayers.swift units
+FirstRunChecks.swift units
+FirstRunKittens.swift units
+FirstRunScene.swift units
+FirstRunView.swift -
+FloatingFile.swift move-drag slim tag units window
+FloatingMenu.swift move-drag slim units window
+FocusOnClick.swift account-drag branch move-drag slim tag units window
+ForkPoint.swift scripted units
+GPUArt.swift units
+GitChip.swift branch move-drag scripted slim tag units window
+GitSync.swift handoff units
+GlassTests.swift -
+GoalTests.swift slim units window
+GoalTroubleTests.swift units
+Goals.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+GoesOn.swift codex machines scripted units window
+GoesOnTests.swift units
+GuestJoin.swift units
+GuestTests.swift units
+Guests.swift account-drag crew drag handoff machines move-drag scripted slim tag units window
+GuestsTab.swift -
+HumanlikeMCP.swift units
+InkButtonStyle.swift branch move-drag slim tag units window
+InspectorView.swift window
+IntegrationCatalog.swift slim units window
+IntegrationCatalogView.swift -
+IntegrationTests.swift units
+JobFlow.swift crew tag units
+JobRunTests.swift units
+JobStarters.swift units window
+JobTriggerForm.swift branch move-drag scripted slim tag units window
+JobTriggers.swift branch crew scripted slim units window
+Jobs.swift account-drag branch codex crew handoff machines move-drag scripted slim tag units window
+KeptFiles.swift codex machines scripted slim tag units window
+KittenArt.swift units window
+Library.swift slim units window
+LidGuard.swift units window
+Lifecycle.swift codex scripted units
+LimitSwitchTests.swift units
+Limits.swift account-drag branch codex crew drag handoff machines move-drag scripted slim tag units uploads window
+Linear.swift units window
+LinearTasks.swift account-drag branch move-drag slim tag units window
+LinkMeta.swift slim tag units window
+LiveHeight.swift slim tag units window
+LiveScrollTest.swift -
+LiveWords.swift codex machines scripted units
+Logos.swift account-drag branch codex machines move-drag scripted slim tag units window
+Look.swift account-drag branch codex crew drag handoff machines move-drag scripted slim tag units window
+LookFiles.swift window
+LookPanel.swift window
+LookShots.swift account-drag branch move-drag slim tag units window
+MCPs.swift codex scripted tag window
+MacLine.swift units
+MachineTests.swift machines units
+MachineTools.swift machines units
+Machines.swift machines units
+MachinesView.swift machines units
+MediaPeek.swift units
+MemoryGuard.swift memory units window
+MemoryGuardTests.swift memory units
+MenuBar.swift account-drag branch codex crew drag machines move-drag scripted slim tag window
+MessageBox.swift branch move-drag scripted slim tag units window
+ModelPicker.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+MoveChat.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+MoveChatTests.swift units
+MoveDragTest.swift account-drag move-drag
+Names.swift codex machines scripted slim units window
+NeedsYou.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+NetWatch.swift crew tag units uploads
+NewChat.swift branch move-drag scripted slim tag units window
+Onboarding.swift units
+OneColor.swift units
+OnePicture.swift codex scripted units window
+OnePictureTests.swift units
+OutsideQuestions.swift units window
+PRReviews.swift units
+PRs.swift account-drag branch codex crew handoff machines move-drag scripted slim tag units window
+PageCamera.swift slim tag units window
+PageGift.swift branch move-drag scripted slim tag units window
+PageGiftsRun.swift -
+PageHead.swift slim window
+PageInReply.swift slim tag units window
+PageShots.swift branch move-drag scripted slim tag units window
+PageShotsTests.swift units
+PageShotsView.swift branch move-drag scripted slim tag units window
+PageTrouble.swift units window
+PasteChecks.swift units
+Peek.swift branch scripted slim units window
+PeekTests.swift units
+Permissions.swift units window
+PersistentPicker.swift units window
+PersistentPickerTests.swift window
+PluginTests.swift units
+Plugins.swift slim units
+PluginsView.swift -
+ProjectGlyph.swift account-drag branch move-drag slim tag units window
+ProjectLight.swift slim units window
+ProjectStyle.swift account-drag branch drag move-drag slim tag units window
+PutAway.swift scripted units window
+PutAwayTests.swift units
+Queue.swift branch codex machines move-drag scripted slim tag units window
+QuitGuard.swift units
+RailProjects.swift account-drag branch codex crew drag machines move-drag scripted slim tag units window
+RailView.swift branch drag move-drag slim tag units window
+ReadAloud.swift branch move-drag scripted slim tag units window
+RecentCache.swift branch codex move-drag scripted slim tag units window
+RenderTorture.swift -
+ReportUploader.swift units window
+Roadmap.swift codex units window
+RoadmapTests.swift units
+RoadmapTools.swift units
+RoadmapVersionTests.swift units
+RoadmapView.swift units
+RootView.swift account-drag branch codex crew drag machines move-drag scripted slim tag units window
+Router.swift account-drag branch codex machines move-drag scripted slim tag units window
+ScrollFollow.swift branch move-drag scripted slim tag units window
+Search.swift slim units
+Selection.swift account-drag branch move-drag scripted slim tag units window
+SelfTest.swift codex handoff machines memory scripted units window
+Session.swift account-drag branch codex crew handoff machines move-drag scripted slim tag units window
+SessionStore.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+SessionView.swift branch codex move-drag scripted slim tag units window
+SettingsPage.swift slim units window
+ShiftKey.swift account-drag branch move-drag scripted slim tag units window
+ShiftKeyTests.swift units window
+ShownTwice.swift branch move-drag scripted slim tag units window
+SideChat.swift codex scripted slim tag units window
+SideKeys.swift units window
+SidebarHead.swift slim window
+SidebarLines.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+SidebarMarks.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+SidebarNav.swift drag slim units
+SidebarSearchTests.swift units
+SidebarShots.swift move-drag slim
+SidebarSort.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+Skills.swift slim
+SleepGuard.swift units window
+SlimList.swift account-drag branch codex crew drag machines move-drag scripted slim tag units window
+SlimListTest.swift slim
+SlimPages.swift slim units window
+SlimRail.swift account-drag branch codex drag move-drag scripted slim tag units window
+SlimTests.swift units
+SlowChecks.swift codex handoff machines memory scripted units
+StartOn.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+SubSessions.swift account-drag branch codex crew machines move-drag scripted slim tag units window
+Suggestions.swift branch move-drag scripted slim units
+SwitchEndTest.swift drag
+TableMedia.swift slim tag units window
+TaskBoard.swift branch tag units window
+TenPagesRun.swift -
+Terminal.swift units window
+ToolChips.swift branch codex machines move-drag scripted slim tag units window
+ToolWords.swift codex machines scripted units window
+TopLine.swift account-drag branch crew drag move-drag scripted slim tag units window
+Transcripts.swift account-drag branch codex crew drag handoff move-drag scripted slim tag units window
+TriggersTest.swift -
+UnderLine.swift branch move-drag scripted slim tag units window
+Updater.swift slim units window
+UploadShots.swift -
+UploadTests.swift units uploads
+UploadWire.swift units uploads
+Uploads.swift units uploads
+UploadsView.swift units uploads
+UsageLedger.swift scripted units
+UsageMoves.swift units
+UsagePrices.swift units
+UsageRecorder.swift units window
+UsageReport.swift units
+UsageShots.swift -
+UsageTests.swift units
+UsageView.swift slim units window
+Util.swift account-drag branch codex crew handoff machines move-drag scripted slim tag units uploads window
+VPS.swift units
+Vault.swift units
+Ways.swift branch scripted slim tag units window
+WeightBench.swift -
+WidgetsOnPage.swift slim tag units window
+WindowShots.swift branch move-drag scripted slim tag units window
+WindowTests.swift units window
+WorkAside.swift branch move-drag scripted slim tag units window
+WorkAsideTests.swift units
+Working.swift account-drag branch codex machines move-drag scripted slim tag units window
+WorkspaceFromChat.swift units
+Workspaces.swift account-drag branch crew move-drag slim tag units window
+You.swift account-drag branch codex crew drag handoff machines move-drag scripted slim tag units window
