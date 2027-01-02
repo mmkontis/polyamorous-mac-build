@@ -1,0 +1,161 @@
+# Compiles Polyamorous for Mac and runs its suites on GitHub's Macs, so that the Mac people work on stays free for them.
+# publish.sh (away) puts this file and the source into a private repository of their own and fetches what comes out. The program leaves
+# here unsigned: signing, Apple's check and the upload happen on the Mac that has the keys. There is no secret in this repository.
+name: Polyamorous for Mac
+
+on:
+  push:
+
+permissions:
+  contents: read
+  actions: read
+
+# Published test runs replace one another even if the local worker was interrupted.
+# A compile on main is independent. Private and daily builds stay per branch.
+concurrency:
+  group: ${{ github.ref_name == 'main' && contains(github.event.head_commit.message, 'program-dmg:') && 'published-tests' || github.ref_name == 'main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # What a run does stands in its commit's message (publish.sh, away): "+suites" also tests, "program-from:RUN" tests what that run
+  # compiled, "program-dmg:FILE" the app that is out under that name, "only:units,window" runs only those, "+covers" counts which code each of them runs through (publish.sh covers).
+  build:
+    name: Build
+    if: ${{ !contains(github.event.head_commit.message, 'program-from:') && !contains(github.event.head_commit.message, 'program-dmg:') }}
+    runs-on: xcode-27
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+      - name: The same Xcode as at home
+        run: |
+          source .github/versions.env
+          x=/Applications/Xcode_$XCODE.app
+          [ -d "$x" ] || { echo "::error::Xcode $XCODE is not on this runner"; ls -d /Applications/Xcode*; exit 1; }
+          echo "DEVELOPER_DIR=$x/Contents/Developer" >> "$GITHUB_ENV"
+      - name: Compile
+        env:
+          COVERS: ${{ contains(github.event.head_commit.message, '+covers') && '1' || '' }}
+        run: COMPILE_ONLY=1 CUT_WAIT=5 ./build.sh
+      - name: Pack
+        run: |
+          mkdir -p out/program
+          cp .build/release/CoworkerCode out/program/
+          ditto .build/release/Sparkle.framework out/program/Sparkle.framework
+          echo "$GITHUB_SHA" > out/program/built-from
+          tar -czf out/program.tgz -C out/program .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: program
+          path: out/program.tgz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  # Which of the two Macs have something to do: one without a suite that is asked for isn't waited for. On Linux, beside the compile.
+  plan:
+    name: Plan
+    # A remote release compile only supplies the binary. The published DMG gets tested once.
+    if: ${{ contains(github.event.head_commit.message, '+suites') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rows: ${{ steps.rows.outputs.rows }}
+    steps:
+      - id: rows
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          only=$(sed -n 's/.*only:\([a-z,-]*\).*/\1/p' <<<"$MESSAGE" | head -1); rows=
+          # Two groups, not one for each few suites: waiting for a free Mac takes longer than the suites do. The first asks for two kinds of Mac at once
+          # and takes the one that comes first: on 30 Dec 2026 none with macOS 27 came in 45 minutes, while the others took three.
+          while read -r row macs suites; do want=
+            for n in $suites; do if [ -z "$only" ] || [[ ",$only," == *",$n,"* ]]; then want="$want $n"; fi; done
+            [ -z "$want" ] || for on in ${macs//,/ }; do rows="$rows${rows:+,}{\"row\":$row,\"on\":\"$on\",\"suites\":\"${want# }\"}"; done
+          done <<'X'
+          1 macos-26,xcode-27 codex units tag memory handoff uploads scripted machines
+          2 macos-26 window slim branch crew drag move-drag account-drag
+          X
+          echo "rows=[$rows]" | tee -a "$GITHUB_OUTPUT"
+
+  suites:
+    name: Suites ${{ matrix.row }} (${{ matrix.on }})
+    needs: [build, plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.rows != '[]' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    # The windows only on the macOS most people have; when all its Macs are taken, publish.sh asks again.
+    # On macOS 27 a press on a side panel's tab moves the window (8 checks of `window`, 28 Dec 2026).
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.rows) }}
+    steps:
+      - name: Is another Mac at it already
+        id: first
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ME: Suites ${{ matrix.row }} (${{ matrix.on }})
+        run: |
+          # The same question as in publish.sh (groups). Of two that begin together, the earlier one does it.
+          sleep 5
+          first=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=50" --jq '[.jobs[]|select((.name|startswith("Suites ${{ matrix.row }} (")) and (.status=="in_progress" or any(.steps[]?; .name=="Suites" and (.conclusion=="success" or .conclusion=="failure"))))]|sort_by(.started_at, .name)|.[0].name // ""') || first=
+          [ -z "$first" ] || [ "$first" = "$ME" ] || { echo "$first does it"; echo "other=1" >> "$GITHUB_OUTPUT"; }
+      - uses: actions/checkout@v7
+        if: ${{ !steps.first.outputs.other }}
+      - name: Which program
+        id: program
+        if: ${{ !steps.first.outputs.other }}
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          dmg=$(sed -n 's/.*program-dmg:\([A-Za-z0-9._-]*\).*/\1/p' <<<"$MESSAGE" | head -1)
+          if [ -z "$dmg" ]; then echo "run=$(sed -n 's/.*program-from:\([0-9][0-9]*\).*/\1/p' <<<"$MESSAGE" | head -1 | grep . || echo "$GITHUB_RUN_ID")" >> "$GITHUB_OUTPUT"; exit; fi
+          # The very app people download, out of its bundle and signed for this Mac alone: with the hardened runtime no test could run unseen.
+          mkdir -p out/dmg out/made; curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors "https://media.humanlike.co/coworker-code/$dmg" -o out/app.dmg
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint out/dmg out/app.dmg; app="out/dmg/Coworker Code.app/Contents"
+          cp "$app/MacOS/CoworkerCode" out/made/; ditto "$app/Frameworks/Sparkle.framework" out/made/Sparkle.framework; hdiutil detach -quiet out/dmg || true
+          codesign -f -s - -i CoworkerCode out/made/CoworkerCode; tar -czf out/program.tgz -C out/made .
+      - uses: actions/download-artifact@v8
+        if: ${{ !steps.first.outputs.other && steps.program.outputs.run != '' }}
+        with:
+          name: program
+          path: out
+          run-id: ${{ steps.program.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: The real engines, in the versions used at home
+        if: ${{ !steps.first.outputs.other }}
+        run: |
+          source .github/versions.env
+          curl -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE" & a=$!
+          npm install -g --no-fund --no-audit "@openai/codex@$CODEX" & b=$!
+          wait $a; wait $b
+          "$HOME/.local/bin/claude" --version; codex --version
+          time "$(command -v python3)" -c ''; time /usr/bin/python3 -c ''
+      - name: Suites
+        if: ${{ !steps.first.outputs.other }}
+        env:
+          COVERS: ${{ contains(github.event.head_commit.message, '+covers') && '1' || '' }}
+        run: |
+          want=" ${{ matrix.suites }}"
+          # The project that stands over the made-up ones in the list at home (move-drag lets go under it).
+          mkdir -p out/program out/results /private/tmp/claude-501 ~/Projects/HumanlikeAI
+          # Without a trackpad macOS shows scroll bars all the time, which takes room that the pages at home have.
+          defaults write -g AppleShowScrollBars -string WhenScrolling
+          tar -xzf out/program.tgz -C out/program
+          ./publish.sh _row "$PWD/out/program/CoworkerCode" "$PWD" "$PWD/out/results" $want
+          if [[ " $want " == *" units "* ]]; then
+            mkdir -p .build
+            APP="$PWD/out/program/CoworkerCode" LOOK_ONLY=side-queue SHOT_FRAMEVIEW=1 \
+              tests/unseen/run.sh 90 3000 --look-shots "$PWD/out/results" box
+          fi
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() && !steps.first.outputs.other }}
+        with:
+          name: results-${{ matrix.row }}
+          path: out/results
+          retention-days: 3
+          overwrite: true
